@@ -56,6 +56,7 @@ std::string_view name(Reason value)
     case Reason::ready: return "ready";
     case Reason::missing: return "ineligible-waiter";
     case Reason::invalid: return "invalid-request";
+    case Reason::retry: return "refresh-observations";
     case Reason::disk: return "disk";
     case Reason::pressure: return "memory-pressure";
     case Reason::corrupt: return "corrupt-state";
@@ -164,7 +165,7 @@ Decision decide(const Config& cfg, std::span<const Reservation> reservations,
         if (!w.eligible || !valid(cfg, w.request)
             || (w.request.kind == Class::baseline && !w.baseline_grant)
             || fits(cfg, totals, w.request) != Reason::ready) continue;
-        if (head && (w.id <= head->id || !w.request.covered
+        if (head && (w.id <= head->id || !w.request.enforceable
                      || !w.request.limit || start - obs.now <= cfg.teardown
                      || w.request.limit >= start - obs.now - cfg.teardown)) continue;
         if (!chosen || std::tie(w.rank, w.id) < std::tie(chosen->rank, chosen->id)) chosen = &w;

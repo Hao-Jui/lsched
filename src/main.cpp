@@ -207,7 +207,8 @@ int run(int argc, char** argv)
         bad("invalid declaration or missing time limit (timing and baseline require at most 15 minutes)");
     job.record.front = identity(getpid());
     if (!job.record.front.pid) throw std::runtime_error("submitter identity unavailable");
-    job.record.request.covered = certified(store, job.argv);
+    job.record.coverage = coverage(store, job.argv);
+    job.record.request.enforceable = job.record.coverage == Coverage::leaf;
     const auto gate = gate_path();
     auto handle = enqueue(store, std::move(job.record));
     fault("enqueued", store.root);
@@ -215,10 +216,11 @@ int run(int argc, char** argv)
     for (;;) {
         if (interrupted()) return 130;
         const auto health = observe(store);
+        const auto sampled = now();
         const auto [disk, report] = disk_gate(gate, job.disk);
         const auto result = kernel();
         auto attempt = evaluate(store, handle.id, health, disk, result.pressure == 1
-                                && result.swapouts != std::numeric_limits<std::uint64_t>::max());
+                                && result.swapouts != std::numeric_limits<std::uint64_t>::max(), sampled);
         if (attempt.reservation) {
             handle.token.close();
             std::cerr << "ADMIT " << handle.id;

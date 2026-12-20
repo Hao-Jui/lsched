@@ -45,6 +45,10 @@ local invocation whose executable, inputs, launch helpers, ranks, nested
 commands and descendants satisfy the token and startup contract through
 exit. Keep the certified invocation and its inputs under deployment
 control. Local MPI support needs separate launcher review at cutover.
+The leaf contracts also establish closure after a forced stop. Stage 1
+uses those enforceable release limits for drain and backfill projections.
+A local certification can allow normal release while an interrupted
+launch still needs reconciliation.
 
 A lost supervisor or incomplete closure leaves the reservation charged.
 `queue` displays the known evidence. After establishing positive

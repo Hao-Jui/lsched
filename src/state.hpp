@@ -31,10 +31,12 @@ struct Identity {
 };
 
 enum class Gate { sealed, authorized, closed };
+enum class Coverage { unknown, local, leaf };
 struct Record {
     Id id = 0;
     State state = State::waiting;
     Gate gate = Gate::sealed;
+    Coverage coverage = Coverage::unknown;
     Request request;
     uid_t uid = 0;
     std::string nonce, boot, lane, label, command, note, hold;
@@ -61,7 +63,11 @@ Tick now();
 std::string utc();
 std::string key(std::string_view tree, Id id);
 Fd token(const fs::path&, int mode);
+#ifdef LSCHED_TESTING
 void fault(std::string_view, const fs::path&);
+#else
+inline void fault(std::string_view, const fs::path&) {}
+#endif
 bool safe_label(std::string_view);
 
 class Store {

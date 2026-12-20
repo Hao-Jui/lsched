@@ -1,5 +1,7 @@
 #include "state.hpp"
 
+#include <CommonCrypto/CommonDigest.h>
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -22,6 +24,26 @@ namespace {
 constexpr std::size_t max_record = 16 * 1024 * 1024;
 constexpr int regular_flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
 
+std::string digest(std::string_view data)
+{
+    std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> bytes{};
+    CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), bytes.data());
+    std::ostringstream out;
+    for (unsigned byte : bytes) out << std::hex << std::setw(2) << std::setfill('0') << byte;
+    return out.str();
+}
+std::string framed(std::string_view data)
+{
+    return digest(data) + "\n" + std::string(data);
+}
+std::string_view verified(std::string_view data)
+{
+    constexpr auto end = 2 * CC_SHA256_DIGEST_LENGTH;
+    if (data.size() <= end || data[end] != '\n' || digest(data.substr(end + 1)) != data.substr(0, end))
+        throw std::runtime_error("invalid state checksum");
+    return data.substr(end + 1);
+}
+
 [[noreturn]] void failure(const fs::path& path)
 {
     throw std::system_error(errno, std::generic_category(), path.string());
@@ -43,6 +65,12 @@ Fd open_file(const fs::path& path, int flags, mode_t mode = 0600)
 }
 void put(int fd, std::string_view data, const fs::path& path)
 {
+#ifdef LSCHED_TESTING
+    if (const char* full = std::getenv("LSCHED_TEST_FULL"); full && path.filename() == full) {
+        errno = ENOSPC;
+        failure(path);
+    }
+#endif
     while (!data.empty()) {
         const auto n = write(fd, data.data(), data.size());
         if (n < 0 && errno == EINTR) continue;
@@ -205,9 +233,9 @@ Fd token(const fs::path& path, int mode)
     return Fd{};
 }
 
-void fault([[maybe_unused]] std::string_view name, [[maybe_unused]] const fs::path& root)
-{
 #ifdef LSCHED_TESTING
+void fault(std::string_view name, const fs::path& root)
+{
     const char* point = std::getenv("LSCHED_TEST_POINT");
     if (!point || name != point) return;
     const auto marker = root / ("hit-" + std::string(name));
@@ -219,8 +247,8 @@ void fault([[maybe_unused]] std::string_view name, [[maybe_unused]] const fs::pa
     fd.close();
     while (access(resume.c_str(), F_OK) && errno == ENOENT)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-#endif
 }
+#endif
 
 bool safe_label(std::string_view s)
 {
@@ -235,7 +263,7 @@ std::string serialize(const Record& r)
     std::ostringstream out;
     out << "1 " << r.id << ' ' << static_cast<int>(r.state) << ' ' << static_cast<int>(r.gate)
         << ' ' << static_cast<int>(r.request.kind) << ' ' << r.request.bytes << ' ' << r.request.cpu
-        << ' ' << r.request.limit << ' ' << r.request.estimate << ' ' << r.request.covered
+        << ' ' << r.request.limit << ' ' << r.request.estimate << ' ' << static_cast<int>(r.coverage)
         << ' ' << r.uid << ' ' << r.created << ' ' << r.heartbeat << ' ' << r.ticket
         << ' ' << r.deadline << ' ' << r.age << ' ' << r.revision << ' ' << r.eligible;
     for (const auto* value : {&r.nonce, &r.boot, &r.lane, &r.label, &r.command, &r.note, &r.hold})
@@ -244,16 +272,16 @@ std::string serialize(const Record& r)
     for (const auto& p : {r.front, r.guard, r.launcher}) identity(p);
     out << ' ' << r.roster.size();
     for (const auto& p : r.roster) identity(p);
-    return out.str() + "\n";
+    return framed(out.str() + "\n");
 }
 
 Record parse_record(const std::string& data)
 {
-    std::istringstream in(data);
-    int version = 0, state = -1, gate = -1, kind = -1;
+    std::istringstream in{std::string(verified(data))};
+    int version = 0, state = -1, gate = -1, kind = -1, coverage = -1;
     Record r;
     in >> version >> r.id >> state >> gate >> kind >> r.request.bytes >> r.request.cpu
-       >> r.request.limit >> r.request.estimate >> r.request.covered >> r.uid
+       >> r.request.limit >> r.request.estimate >> coverage >> r.uid
        >> r.created >> r.heartbeat >> r.ticket >> r.deadline >> r.age >> r.revision >> r.eligible;
     for (auto* value : {&r.nonce, &r.boot, &r.lane, &r.label, &r.command, &r.note, &r.hold})
         in >> std::quoted(*value);
@@ -270,6 +298,7 @@ Record parse_record(const std::string& data)
     end(in);
     if (version != 1 || !r.id || state < 0 || state > static_cast<int>(State::released)
         || gate < 0 || gate > static_cast<int>(Gate::closed) || kind < 0 || kind > 2
+        || coverage < 0 || coverage > static_cast<int>(Coverage::leaf)
         || r.uid != geteuid() || r.nonce.size() != 32 || !safe_label(r.nonce)
         || !safe_label(r.boot) || !safe_label(r.lane) || !safe_label(r.label)
         || r.created <= 0 || r.heartbeat <= 0 || r.ticket < 0 || r.deadline < 0
@@ -278,6 +307,13 @@ Record parse_record(const std::string& data)
     r.state = static_cast<State>(state);
     r.gate = static_cast<Gate>(gate);
     r.request.kind = static_cast<Class>(kind);
+    r.coverage = static_cast<Coverage>(coverage);
+    r.request.enforceable = r.coverage == Coverage::leaf;
+    if ((r.state == State::waiting && r.gate != Gate::sealed)
+        || (r.state == State::running && (r.gate == Gate::sealed || !r.guard.pid || !r.launcher.pid))
+        || ((r.state == State::released || r.state == State::accounted || r.state == State::uncertain)
+            && (r.gate != Gate::closed || r.note.empty())))
+        throw std::runtime_error("inconsistent reservation lifecycle");
     return r;
 }
 
@@ -298,7 +334,7 @@ Store::Store() : boot(boot_id())
         if (!present(root / "sequence")) {
             if (!ids("live").empty() || !ids("waiting").empty() || !fs::is_empty(root / "history")
                 || present(root / "pending")) throw std::runtime_error("missing sequence");
-            replace(root / "sequence", "1");
+            replace(root / "sequence", framed("1"));
         }
         replace(root / "config", "1 17179869184 12 1 6442450944 4 30 6000000000\n");
     }
@@ -311,7 +347,7 @@ Store::Store() : boot(boot_id())
         || config.timing != 1 || config.large != 6 * gib || config.timing_age != 4
         || config.job_age != 30 || config.teardown != 6 * second)
         throw std::runtime_error("invalid configuration");
-    number(read_file(root / "sequence"));
+    number(verified(read_file(root / "sequence")));
 }
 
 Fd Store::lock()
@@ -338,7 +374,7 @@ void Store::commit(const std::vector<Change>& changes)
         if (!valid_path(c)) throw std::runtime_error("invalid state operation");
         out << static_cast<int>(c.kind) << ' ' << std::quoted(c.path) << ' ' << std::quoted(c.data) << '\n';
     }
-    const auto data = out.str();
+    const auto data = framed(out.str());
     if (data.size() > max_record) throw std::runtime_error("transaction too large");
     replace(root / "pending", data);
     replay();
@@ -347,7 +383,8 @@ void Store::commit(const std::vector<Change>& changes)
 void Store::replay()
 {
     if (!present(root / "pending")) return;
-    std::istringstream in(read_file(root / "pending"));
+    const auto data = read_file(root / "pending");
+    std::istringstream in{std::string(verified(data))};
     std::size_t count = 0;
     in >> count;
     if (!count || count > 100'000) throw std::runtime_error("invalid pending transaction");
@@ -370,6 +407,12 @@ void Store::replay()
             put(fd.value, "\n" + c.data, path);
             sync_dir(path.parent_path());
             fault("history-appended", root);
+#ifdef LSCHED_TESTING
+            if (c.data.find("\tEND\t") != std::string::npos) fault("terminal-history", root);
+            if (c.data.find("\tORPHAN\t") != std::string::npos) fault("orphan-history", root);
+            if (c.data.find("\tTICKET\t") != std::string::npos) fault("ticket-history", root);
+            if (c.data.find("\tREATTACH\t") != std::string::npos) fault("reattach-history", root);
+#endif
         } else {
             const auto dest = root / c.data;
             if (present(path)) {
@@ -395,9 +438,9 @@ void Store::clean()
 
 Id Store::allocate()
 {
-    const Id id = number(read_file(root / "sequence"));
+    const Id id = number(verified(read_file(root / "sequence")));
     if (id == std::numeric_limits<Id>::max()) throw std::runtime_error("sequence exhausted");
-    replace(root / "sequence", std::to_string(id + 1));
+    replace(root / "sequence", framed(std::to_string(id + 1)));
     return id;
 }
 Fd Store::stage(Id id, const Record& r, int mode)

@@ -7,7 +7,7 @@
 #include <fcntl.h>
 #include <libproc.h>
 #include <mach/mach.h>
-#include <set>
+#include <map>
 #include <sys/proc.h>
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
@@ -124,7 +124,7 @@ Kernel kernel()
     return {status == KERN_SUCCESS ? stats.swapouts : ~0ULL, level, load};
 }
 
-std::vector<Identity> discover(pid_t launcher, const struct stat& inode, bool& complete)
+std::vector<Identity> discover(Identity launcher, const struct stat& inode, bool& complete)
 {
     std::vector<pid_t> all(2048);
     int count = proc_listallpids(all.data(), static_cast<int>(all.size() * sizeof(pid_t)));
@@ -142,12 +142,20 @@ std::vector<Identity> discover(pid_t launcher, const struct stat& inode, bool& c
         const auto b = info(all[i]);
         if (b && b->pbi_uid == geteuid() && b->pbi_status != SZOMB) candidates.push_back(*b);
     }
-    std::set<pid_t> tree;
-    if (launcher > 1) tree.insert(launcher);
+    std::map<pid_t, Identity> tree;
+    for (const auto& b : candidates) {
+        if (identity(b) == launcher) tree.emplace(launcher.pid, launcher);
+    }
     std::size_t before = 0;
     while (before != tree.size()) {
         before = tree.size();
-        for (const auto& b : candidates) if (tree.contains(b.pbi_ppid)) tree.insert(b.pbi_pid);
+        for (const auto& b : candidates) {
+            const auto parent = tree.find(b.pbi_ppid);
+            if (parent == tree.end()) continue;
+            const auto p = identity(b);
+            if (std::tie(parent->second.sec, parent->second.usec) <= std::tie(p.sec, p.usec))
+                tree.emplace(p.pid, p);
+        }
     }
     std::vector<Identity> owned;
     for (const auto& b : candidates) {

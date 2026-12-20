@@ -78,7 +78,7 @@ bool matches(const Record& a, const Record& b)
     const auto& y = b.request;
     return a.lane == b.lane && a.label == b.label && a.command == b.command
         && x.kind == y.kind && x.bytes == y.bytes && x.cpu == y.cpu
-        && x.limit == y.limit && x.estimate == y.estimate && x.covered == y.covered;
+        && x.limit == y.limit && x.estimate == y.estimate && a.coverage == b.coverage;
 }
 
 std::optional<Drain> prior(const Store& store)
@@ -87,8 +87,9 @@ std::optional<Drain> prior(const Store& store)
         std::istringstream in(read_file(store.root / "drain"));
         Drain d{};
         std::string boot, extra;
-        if ((in >> boot >> d.head >> d.start) && !(in >> extra) && boot == store.boot && d.head && d.start > 0)
-            return d;
+        if (!(in >> boot >> d.head >> d.start) || (in >> extra) || !safe_label(boot)
+            || d.start < 0 || ((!d.head) != (!d.start))) throw std::runtime_error("malformed drain");
+        if (boot == store.boot && d.head) return d;
     } catch (const std::system_error& e) {
         if (e.code().value() != ENOENT) throw;
     }
@@ -187,7 +188,7 @@ void recover(Store& store, const HealthMap& health, std::vector<Record>& records
             if (!retire(store, r, ex, r.note)) throw std::runtime_error("terminal token contention");
             continue;
         }
-        if (ex && r.boot != store.boot && r.request.covered) {
+        if (ex && r.boot != store.boot && r.coverage != Coverage::unknown) {
             retire(store, r, ex, "verified different boot for a certified local command");
             continue;
         }
@@ -208,10 +209,12 @@ void recover(Store& store, const HealthMap& health, std::vector<Record>& records
     std::erase_if(records, [](const Record& r) { return r.state == State::released; });
 }
 
-Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, bool pressure)
+Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, bool pressure, Tick sampled)
 {
     const auto lease = store.lock();
     const auto time = now();
+    if (time - sampled >= 2 * second)
+        return {{Decision::hold, Reason::retry, {}}, {}, Fd{}};
     bool good = true;
     auto active = live(store, good);
     recover(store, health, active);
@@ -231,7 +234,7 @@ Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, boo
     }
     for (const auto& r : active) {
         const auto it = health.find(r.id);
-        const bool enforcing = r.request.covered && r.boot == store.boot && r.deadline > time
+        const bool enforcing = r.request.enforceable && r.boot == store.boot && r.deadline && r.deadline + store.config.teardown > time
             && it != health.end() && it->second.guard == r.guard && it->second.enforcing;
         reservations.push_back({r.id, r.request, r.state,
                                 enforcing ? std::optional(r.deadline + store.config.teardown) : std::nullopt});
@@ -292,7 +295,8 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out)
     for (const auto& r : records) {
         line(r, name(r.state));
         out << " guard=" << r.guard.pid << " launcher=" << r.launcher.pid
-            << " roster=" << r.roster.size() << " coverage=" << (r.request.covered ? "local" : "unknown")
+            << " roster=" << r.roster.size() << " coverage="
+            << (r.coverage == Coverage::leaf ? "leaf" : r.coverage == Coverage::local ? "local" : "unknown")
             << " elapsed_s=" << (r.boot == store.boot ? (now() - r.created) / second : 0)
             << " reason=" << r.note << '\n';
     }

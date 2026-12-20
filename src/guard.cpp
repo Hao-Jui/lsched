@@ -138,12 +138,12 @@ void close_gate(Store& store, Record& r, std::string_view type, std::string_view
     advance(store, r, type, r.note);
 }
 
-int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t child, Kernel initial, bool direct_leaf)
+int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t child, Kernel initial)
 {
     int status = 0;
     bool reaped = false, complete = true, stopped = false, abnormal = false;
     Tick stop_at = 0, over_cpu_at = 0, prior_tick = now();
-    std::uint64_t peak = 0;
+    std::uint64_t peak = 0, peak_rss = 0, sampled_cpu = 0;
     bool footprint_reported = false, cpu_reported = false;
     std::map<pid_t, std::pair<Identity, std::uint64_t>> last;
     std::map<pid_t, Identity> roster;
@@ -163,10 +163,10 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
                 return 1;
             }
         }
-        const auto identities = discover(reaped || presence(r.launcher) != Presence::alive ? 0 : child, inode, complete);
+        const auto identities = discover(reaped ? Identity{} : r.launcher, inode, complete);
         for (const auto& p : identities) roster[p.pid] = p;
         std::vector<Identity> changes, active;
-        std::uint64_t footprint = 0, cpu = 0;
+        std::uint64_t footprint = 0, rss = 0, cpu = 0;
         for (const auto& [pid, p] : roster) {
             changes.push_back(p);
             const auto live = presence(p);
@@ -175,8 +175,14 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
             active.push_back(p);
             if (const auto metrics = usage(p)) {
                 footprint += metrics->footprint;
+                rss += metrics->rss;
                 auto& old = last[pid];
-                if (old.first == p && metrics->cpu_ns >= old.second) cpu += metrics->cpu_ns - old.second;
+                if (old.first == p && metrics->cpu_ns >= old.second) {
+                    cpu += metrics->cpu_ns - old.second;
+                    sampled_cpu += metrics->cpu_ns - old.second;
+                } else if (old.first != p) {
+                    sampled_cpu += metrics->cpu_ns;
+                }
                 old = {p, metrics->cpu_ns};
             }
         }
@@ -187,6 +193,7 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
             advance(store, r);
         }
         peak = std::max(peak, footprint);
+        peak_rss = std::max(peak_rss, rss);
         const auto k = kernel();
         const auto t = now();
         const bool many_cpu = t > prior_tick && static_cast<long double>(cpu) / (t - prior_tick) > r.request.cpu + 1;
@@ -230,10 +237,12 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
                 const auto lease = store.lock();
                 r = store.read("live", r.id);
                 proof = reason + " status=" + std::to_string(status) + " peak_bytes=" + std::to_string(peak)
+                    + " peak_rss_bytes=" + std::to_string(peak_rss)
+                    + " sampled_cpu_ns=" + std::to_string(sampled_cpu)
                     + " " + sample_text(k) + " " + peers(store, r.id);
                 advance(store, r, "FINISH", proof);
             }
-            if (r.request.covered && complete && (!abnormal || direct_leaf)) {
+            if (r.coverage != Coverage::unknown && complete && (!abnormal || r.coverage == Coverage::leaf)) {
                 if (finish(store, r, shared, "certified local closure; " + proof))
                     return !stopped && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
             }
@@ -250,10 +259,16 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, char* 
     ready.read.close();
     r.guard = identity(getpid());
     if (!r.guard.pid) return 1;
+    struct stat inode{};
+    if (fstat(shared.value, &inode)) return 1;
     {
         const auto lease = store.lock();
         auto current = store.read("live", r.id);
-        if (current.gate != Gate::sealed || current.state != State::prelaunch) return 1;
+        struct stat path{};
+        const auto token_path = store.root / key("live", r.id) / "token";
+        if (current.gate != Gate::sealed || current.state != State::prelaunch
+            || current.nonce != r.nonce || lstat(token_path.c_str(), &path)
+            || !token_inode(shared.value, path)) return 1;
         current.guard = r.guard;
         advance(store, current, "GUARD", "startup token verified");
     }
@@ -265,8 +280,6 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, char* 
         uncertain(store, r, false, "kernel preflight failed after authorization");
         return 1;
     }
-    struct stat inode{};
-    if (fstat(shared.value, &inode)) return 1;
     const auto environment = marker(store, r, inode);
     Pipe exec_gate;
     fault("before-fork", store.root);
@@ -298,7 +311,9 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, char* 
             r.state = State::running;
             r.launcher = launcher;
             r.note = "launcher acknowledged behind exec gate";
-            advance(store, r, "START", sample_text(initial) + " " + peers(store, r.id));
+            auto start = sample_text(initial) + " " + peers(store, r.id);
+            if (r.request.kind == Class::baseline && initial.load > 3) start += " baseline-loaded";
+            advance(store, r, "START", start);
         }
     }
     fault("running", store.root);
@@ -308,7 +323,7 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, char* 
         uncertain(store, r, false, "exec handoff failed");
         return 1;
     }
-    return watch(store, r, std::move(shared), inode, child, initial, leaf(argv[0]));
+    return watch(store, r, std::move(shared), inode, child, initial);
 }
 }
 
@@ -322,10 +337,10 @@ void install_handlers()
     signal(SIGPIPE, SIG_IGN);
 }
 
-bool certified(const Store& store, char* const argv[])
+Coverage coverage(const Store& store, char* const argv[])
 {
     // These system leaf commands have no alternate payload or launcher mode.
-    if (leaf(argv[0])) return true;
+    if (leaf(argv[0])) return Coverage::leaf;
     try {
         std::istringstream lines(read_file(store.root / "ownership.txt"));
         for (std::string line; std::getline(lines, line);) {
@@ -336,12 +351,12 @@ bool certified(const Store& store, char* const argv[])
             for (; argv[i]; ++i) {
                 if (!(fields >> std::quoted(argument)) || argument != argv[i]) break;
             }
-            if (!argv[i] && !(fields >> argument) && fs::path(argv[0]).is_absolute()) return true;
+            if (!argv[i] && !(fields >> argument) && fs::path(argv[0]).is_absolute()) return Coverage::local;
         }
     } catch (const std::system_error& e) {
         if (e.code().value() != ENOENT) throw;
     }
-    return false;
+    return Coverage::unknown;
 }
 
 int launch(Store& store, Record r, Fd shared, char* const argv[])
@@ -426,7 +441,8 @@ bool cancel(Store& store, Id id)
     {
         const auto lease = store.lock();
         r = store.read("live", id);
-        if (r.uid != geteuid() || r.boot != store.boot || r.state != State::running) return false;
+        if (r.uid != geteuid() || r.boot != store.boot || !r.guard.pid
+            || (r.state != State::running && r.state != State::prelaunch)) return false;
     }
     return deliver(r.guard, SIGTERM);
 }

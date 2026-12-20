@@ -9,5 +9,5 @@ int launch(Store&, Record, Fd, char* const argv[]);
 int attach(char* const argv[], const Request* nested = nullptr);
 bool cancel(Store&, Id);
 bool reconcile(Store&, Id, std::string_view);
-bool certified(const Store&, char* const argv[]);
+Coverage coverage(const Store&, char* const argv[]);
 }

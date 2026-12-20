@@ -23,7 +23,7 @@ struct Evaluation {
 };
 
 Handle enqueue(Store&, Record);
-Evaluation evaluate(Store&, Id, const HealthMap&, bool disk, bool pressure);
+Evaluation evaluate(Store&, Id, const HealthMap&, bool disk, bool pressure, Tick sampled);
 std::vector<Record> live(Store&, bool& valid);
 std::vector<Record> reservations(Store&);
 void advance(Store&, Record&, std::string_view event_type = {}, std::string_view detail = {});

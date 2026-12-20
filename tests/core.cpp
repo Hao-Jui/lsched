@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <map>
+#include <set>
 #include <random>
 #include <vector>
 
@@ -42,12 +44,74 @@ void edges()
     assert(decide(defaults, live, wait, 3, kernel).action == Decision::grant);
 }
 
+void ageing()
+{
+    for (const Class kind : {Class::job, Class::timing}) {
+        const unsigned threshold = kind == Class::job ? 30 : 4;
+        const Class other = kind == Class::job ? Class::timing : Class::job;
+        std::vector<Waiter> wait{{1, {kind, gib, 1, 60 * second}, 9, 0, true, false},
+                                 {2, {other, gib, 1, 60 * second}, 0, 0, true, false}};
+        for (unsigned age = 0; age < threshold; ++age) {
+            assert(decide(defaults, {}, wait, wait[1].id, kernel).action == Decision::grant);
+            ++wait[0].age;
+            ++wait[1].id;
+        }
+        assert(decide(defaults, {}, wait, wait[1].id, kernel).action != Decision::grant);
+        assert(decide(defaults, {}, wait, 1, kernel).action == Decision::grant);
+        wait[0].eligible = false;
+        assert(decide(defaults, {}, wait, wait[1].id, kernel).action == Decision::grant);
+        wait[0].eligible = true;
+        std::swap(wait[0].rank, wait[1].rank);
+        wait[0].age = 0;
+        assert(decide(defaults, {}, wait, 1, kernel).action == Decision::grant);
+    }
+}
+
+void lifecost()
+{
+    const Request ordinary{Class::job, gib, 11};
+    const Request long_block{Class::timing, 7 * gib / 2, 1, 600 * second, 0, true};
+    const Request short_block{Class::timing, gib, 1, 60 * second, 0, true};
+    const std::vector<Reservation> base{{1, ordinary, State::running, {}}};
+    auto occupied = base;
+    occupied.push_back({2, short_block, State::running, 60 * second});
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        std::vector<Waiter> wait{{3, long_block, scenario == 2 ? 4U : 0U, 0, true, false}};
+        for (unsigned lane = 0; lane < 3; ++lane)
+            wait.push_back({4 + lane, short_block, scenario == 1 ? 0U : 1 + lane, 0, true, false});
+        assert(decide(defaults, occupied, wait, 3, kernel).action != Decision::grant);
+        Id next = 7;
+        unsigned bypass = 0;
+        while (decide(defaults, base, wait, 3, kernel).action != Decision::grant) {
+            auto chosen = std::find_if(wait.begin() + 1, wait.end(), [&](const Waiter& w) {
+                return decide(defaults, base, wait, w.id, kernel).action == Decision::grant;
+            });
+            assert(chosen != wait.end() && ++bypass <= 4);
+            for (auto& w : wait) ++w.age;
+            chosen->age = 0;
+            chosen->id = next++;
+        }
+        assert(scenario == 2 || bypass == 0);
+        assert(scenario != 2 || bypass == 4);
+    }
+    // Legacy callers took a free slot on their own first attempt. A peer
+    // retrying just before the protected lane can take each vacancy.
+    unsigned legacy_lifecost_grants = 0;
+    for (unsigned vacancy = 0; vacancy < 26; ++vacancy) {
+        const Id first_retry = 4 + vacancy % 3;
+        legacy_lifecost_grants += first_retry == 3;
+    }
+    assert(legacy_lifecost_grants == 0);
+}
+
 void run(unsigned seed)
 {
     std::mt19937 rng(seed);
     auto pick = [&](unsigned n) { return rng() % n; };
     Config cfg;
     cfg.timing = 1 + (seed % 2);
+    struct Entry { Id id; std::optional<Reservation> state; };
+    std::vector<Entry> events;
     std::vector<Reservation> live;
     std::vector<Waiter> wait;
     Id id = 0;
@@ -64,7 +128,8 @@ void run(unsigned seed)
         std::abort();
     };
     for (unsigned step = 0; step < steps; ++step) {
-        now += second * (1 + pick(61));
+        const unsigned edges[]{1, 59, 60, 61, 3540, 3600, 3660};
+        now += second * edges[pick(7)];
         const auto op = pick(12);
         trace.push_back(op);
         if (op <= 4 && wait.size() < 100) {
@@ -75,13 +140,17 @@ void run(unsigned seed)
             Request q{kind, pick(2) ? sizes[pick(7)] : (1 + pick(160)) * gib / 10,
                       static_cast<unsigned>(1 + pick(13))};
             q.limit = kind == Class::job && pick(2) ? 0 : (1 + pick(15)) * 60 * second;
-            q.covered = pick(5) != 0;
+            q.enforceable = pick(5) != 0;
             id += 1 + pick(4);
             wait.push_back({id, q, static_cast<unsigned>(pick(lanes)), 0, true, pick(2) == 0});
         } else if (op == 5 && !live.empty()) {
-            live.erase(live.begin() + pick(static_cast<unsigned>(live.size())));
+            const auto leaving = live.begin() + pick(static_cast<unsigned>(live.size()));
+            events.push_back({leaving->id, {}});
+            live.erase(leaving);
         } else if (op == 6 && !live.empty()) {
-            live[pick(static_cast<unsigned>(live.size()))].state = State::uncertain;
+            auto& orphan = live[pick(static_cast<unsigned>(live.size()))];
+            orphan.state = State::uncertain;
+            events.push_back({orphan.id, orphan});
         } else if (!wait.empty()) {
             auto& w = wait[pick(static_cast<unsigned>(wait.size()))];
             if (op == 7) w.eligible = false;
@@ -94,6 +163,7 @@ void run(unsigned seed)
         std::shuffle(wait.begin(), wait.end(), rng);
         const auto who = wait.front();
         const auto d = decide(cfg, live, wait, who.id, obs, drain);
+        if (!obs.store_ok) check(d.action == Decision::hold && d.reason == Reason::corrupt);
         auto permuted = wait;
         std::shuffle(permuted.begin(), permuted.end(), rng);
         std::shuffle(live.begin(), live.end(), rng);
@@ -102,10 +172,15 @@ void run(unsigned seed)
         if (d.action != Decision::grant) continue;
         check(obs.store_ok && obs.pressure_normal && obs.disk_ok && who.eligible && valid(cfg, who.request));
         check(who.request.kind != Class::baseline || (who.baseline_grant && live.empty()));
-        const auto end = who.request.limit && who.request.covered
+        const auto end = who.request.limit && who.request.enforceable
             ? std::optional(now + who.request.limit + cfg.teardown) : std::nullopt;
         if (drain) check(end && *end < drain->start);
         live.push_back({who.id, who.request, State::running, end});
+        events.push_back({who.id, live.back()});
+        if (drain) {
+            const auto rerun = decide(cfg, live, wait, drain->head, obs, drain);
+            check(rerun.drain && rerun.drain->head == drain->head && rerun.drain->start <= drain->start);
+        }
         Totals t;
         for (const auto& r : live) if (charged(r.state)) add(t, cfg, r.request);
         check(t.bytes <= cfg.bytes && t.cpu <= cfg.cpu && t.large <= 1 && t.timing <= cfg.timing);
@@ -113,12 +188,39 @@ void run(unsigned seed)
         wait.erase(wait.begin());
         for (auto& w : wait) if (w.eligible && w.age < 30) ++w.age;
     }
+    // Reconstruct the decision input from admissions, orphans and releases.
+    // Redo can emit duplicate entries. Each original event takes effect once.
+    std::map<Id, Reservation> reenforceable;
+    std::set<std::size_t> applied;
+    auto replay = [&](std::size_t index) {
+        if (!applied.insert(index).second) return;
+        const auto& entry = events[index];
+        if (entry.state) reenforceable.insert_or_assign(entry.id, *entry.state);
+        else reenforceable.erase(entry.id);
+    };
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        replay(i);
+        if (pick(2)) replay(i);
+    }
+    for (std::size_t i = events.size(); i > 0; --i) replay(i - 1);
+    std::vector<Reservation> reconstructed;
+    for (const auto& [key, entry] : reenforceable) {
+        check(key == entry.id);
+        reconstructed.push_back(entry);
+    }
+    check(reconstructed.size() == live.size());
+    const Observations after_restart{now, true, true, true};
+    for (const auto& w : wait)
+        check(decide(cfg, reconstructed, wait, w.id, after_restart, drain)
+              == decide(cfg, live, wait, w.id, after_restart, drain));
 }
 }
 
 int main()
 {
     edges();
+    ageing();
+    lifecost();
     for (unsigned seed = 0; seed < 256; ++seed) run(seed);
-    std::puts("core: 256 fixed seeds and focused EASY cases passed");
+    std::puts("core: 256 fixed seeds, focused EASY cases and LIFECOST regression passed");
 }

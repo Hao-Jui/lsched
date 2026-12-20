@@ -23,7 +23,7 @@ HealthMap observe(Store&);
 bool deliver(Identity, int signal);
 std::optional<Usage> usage(Identity);
 Kernel kernel();
-std::vector<Identity> discover(pid_t launcher, const struct stat& token, bool& complete);
+std::vector<Identity> discover(Identity launcher, const struct stat& token, bool& complete);
 bool install_token(Fd&, const struct stat&);
 bool token_inode(int, const struct stat&);
 }

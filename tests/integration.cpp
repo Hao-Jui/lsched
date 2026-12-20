@@ -1,0 +1,848 @@
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <fcntl.h>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <libproc.h>
+#include <mach/mach.h>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <sys/file.h>
+#include <sys/proc_info.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+namespace {
+using Args = std::vector<std::string>;
+using Env = std::map<std::string, std::string>;
+struct Proc {
+    pid_t pid;
+    std::uint64_t sec, usec;
+};
+std::string binary, self;
+
+void expect(bool ok, const std::string& text)
+{
+    if (!ok) throw std::runtime_error(text);
+}
+std::string read(const fs::path& path)
+{
+    std::ifstream file(path);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+void write(const fs::path& path, std::string_view text)
+{
+    std::ofstream out(path);
+    out << text;
+    out.close();
+    expect(static_cast<bool>(out) && chmod(path.c_str(), 0600) == 0, "write fixture " + path.string());
+}
+bool contains(std::string_view text, std::string_view match) { return text.find(match) != text.npos; }
+std::size_t occurrences(std::string_view text, std::string_view match)
+{
+    std::size_t count = 0;
+    for (auto where = text.find(match); where != text.npos; where = text.find(match, where + match.size())) ++count;
+    return count;
+}
+template<class Ready> void until(Ready ready, std::string_view message, int seconds = 20)
+{
+    const auto expiry = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    do {
+        if (ready()) return;
+        std::this_thread::sleep_for(20ms);
+    } while (std::chrono::steady_clock::now() < expiry);
+    throw std::runtime_error("timeout " + std::string(message));
+}
+
+Proc process(pid_t pid)
+{
+    proc_bsdinfo b{};
+    if (pid < 2 || proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &b, sizeof b) != sizeof b || b.pbi_uid != geteuid())
+        return {0, 0, 0};
+    return {pid, b.pbi_start_tvsec, b.pbi_start_tvusec};
+}
+bool same(Proc p)
+{
+    const auto current = process(p.pid);
+    return current.pid && current.sec == p.sec && current.usec == p.usec;
+}
+bool signal_to(Proc p, int signal)
+{
+    if (!same(p)) return false;
+    mach_port_t port = MACH_PORT_NULL;
+    if (task_name_for_pid(mach_task_self(), p.pid, &port) != KERN_SUCCESS) return false;
+    audit_token_t token{};
+    mach_msg_type_number_t size = TASK_AUDIT_TOKEN_COUNT;
+    const auto rc = task_info(port, TASK_AUDIT_TOKEN, reinterpret_cast<task_info_t>(&token), &size);
+    mach_port_deallocate(mach_task_self(), port);
+    return !rc && token.val[5] == static_cast<unsigned>(p.pid) && same(p)
+        && proc_signal_with_audittoken(&token, signal) == 0;
+}
+
+struct Fixture {
+    fs::path root;
+    unsigned counter = 0;
+    struct Child { Proc process; fs::path log; int status = -1; };
+    std::vector<Child> children;
+    std::vector<Proc> known;
+    Fixture()
+    {
+        std::string pattern = (fs::temp_directory_path() / "lsched-test.XXXXXXXX").string();
+        const char* dir = mkdtemp(pattern.data());
+        expect(dir != nullptr, "mkdtemp");
+        root = dir;
+        fs::create_symlink(self, root / "machine-disk-gate");
+    }
+    ~Fixture()
+    {
+        for (auto& child : children) {
+            if (child.status < 0 && waitpid(child.process.pid, nullptr, WNOHANG) == 0) {
+                signal_to(child.process, SIGKILL);
+                while (waitpid(child.process.pid, nullptr, 0) < 0 && errno == EINTR) {}
+            }
+        }
+        for (auto p : known) signal_to(p, SIGKILL);
+        std::error_code err;
+        fs::remove_all(root, err);
+    }
+    std::size_t start(Args args, const Env& env = {}, const std::string& program = binary)
+    {
+        const auto output = root / ("log-" + std::to_string(counter++));
+        const auto pid = fork();
+        expect(pid >= 0, "fixture fork");
+        if (!pid) {
+            const auto fd = open(output.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0) _exit(126);
+            close(fd);
+            unsetenv("LSCHED_RESERVATION");
+            setenv("LSCHED_ROOT", root.c_str(), 1);
+            const auto path = root.string() + ":/opt/homebrew/bin:/usr/bin:/bin";
+            setenv("PATH", path.c_str(), 1);
+            for (const auto& [k, v] : env) setenv(k.c_str(), v.c_str(), 1);
+            if (env.contains("LSCHED_FIXTURE_CWD") && chdir(root.c_str())) _exit(126);
+            args.insert(args.begin(), program);
+            std::vector<char*> argv;
+            for (auto& s : args) argv.push_back(s.data());
+            argv.push_back(nullptr);
+            execv(program.c_str(), argv.data());
+            _exit(127);
+        }
+        auto p = process(pid);
+        if (!p.pid) p.pid = pid;
+        children.push_back({p, output});
+        return children.size() - 1;
+    }
+    std::pair<int,std::string> wait(std::size_t child)
+    {
+        auto& c = children.at(child);
+        until([&] {
+            if (c.status >= 0) return true;
+            int status = 0;
+            if (waitpid(c.process.pid, &status, WNOHANG) != c.process.pid) return false;
+            c.status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+            return true;
+        }, "child " + std::to_string(c.process.pid) + " log=" + read(c.log), 40);
+        return {c.status, read(c.log)};
+    }
+    std::pair<int,std::string> cmd(Args args, const Env& env = {}) { return wait(start(std::move(args), env)); }
+    std::string output(Args args, const Env& env = {})
+    {
+        auto [rc, text] = cmd(std::move(args), env);
+        expect(rc == 0, "unexpected command failure " + text);
+        return text;
+    }
+    Proc hit(const std::string& point)
+    {
+        pid_t pid = 0;
+        until([&] { std::istringstream in(read(root / ("hit-" + point))); return bool(in >> pid); }, point);
+        const auto p = process(pid);
+        expect(p.pid, "missing fault subject " + point);
+        known.push_back(p);
+        return p;
+    }
+    void resume(const std::string& point) { write(root / ("go-" + point), "go"); }
+    Proc from_queue(std::uint64_t id, const std::string& field)
+    {
+        Proc p{};
+        until([&] {
+            std::istringstream in(output({"queue"}));
+            for (std::string line; std::getline(in, line);) {
+                if (!line.starts_with(std::to_string(id) + " ")) continue;
+                const auto at = line.find(field + '=');
+                if (at != line.npos) {
+                    p = process(std::atoi(line.c_str() + at + field.size() + 1));
+                    if (p.pid) return true;
+                }
+            }
+            return false;
+        }, "queue " + field);
+        known.push_back(p);
+        return p;
+    }
+    void certify(const Args& args)
+    {
+        std::ostringstream out;
+        for (const auto& a : args) out << std::quoted(a) << ' ';
+        write(root / "ownership.txt", out.str() + "\n");
+    }
+};
+
+Args sleep_job(std::string duration, std::string name = "sleep", Args args = {})
+{
+    args.insert(args.begin(), {"run", "--mem", "128MiB", "-J", name, "--disk", "0"});
+    args.insert(args.end(), {"--", "/bin/sleep", duration});
+    return args;
+}
+
+int actor(int argc, char** argv)
+{
+    const auto mode = std::string_view(argv[1]);
+    if (mode == "peer-loop") {
+        for (int index = 0; index < 3; ++index) {
+            const auto label = "short-" + std::to_string(index);
+            const auto child = fork();
+            if (child < 0) return 2;
+            if (!child) {
+                execl(argv[2], argv[2], "run", "--lane", argv[3], "-J", label.c_str(), "-p", "timing",
+                      "-t", index == 0 ? "1m" : "5m", "--mem", "128MiB", "--disk", "0",
+                      "--", "/bin/sleep", ".08", static_cast<char*>(nullptr));
+                _exit(127);
+            }
+            int status = 0;
+            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+            if (!WIFEXITED(status) || WEXITSTATUS(status)) return 1;
+        }
+        return 0;
+    }
+    if (mode == "launch-mpi") {
+        const char* dylib = getenv("LSCHED_FIXTURE_INTERPOSER");
+        if (dylib && setenv("DYLD_INSERT_LIBRARIES", dylib, 1)) return 2;
+        execv(argv[2], argv + 2);
+        return 127;
+    }
+    if (mode == "ordered") {
+        const auto base = fs::path(getenv("LSCHED_ROOT"));
+        for (const auto* lock : {"fixture-build", "fixture-suite"}) {
+            const auto fd = open((base / lock).c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+            if (fd < 0 || flock(fd, LOCK_EX)) return 2;
+        }
+        const auto child = fork();
+        if (child < 0) return 2;
+        if (!child) {
+            execl(argv[2], argv[2], "run", "--", "/bin/sleep", ".05", static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        int status = 0;
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    }
+    if (mode == "legacy") {
+        const auto root = fs::path(argv[2]);
+        if (!fs::exists(root / "legacy-enabled")) return 75;
+        std::ofstream out(root / "legacy-data", std::ios::app);
+        out << "legacy fixture row\n";
+        return out ? 0 : 1;
+    }
+    if (mode == "emit") { write(argv[2], "entered"); return 0; }
+    if (mode == "lock-fd") {
+        const auto path = fs::path(getenv("LSCHED_ROOT")) / "lock";
+        struct stat expected{};
+        if (stat(path.c_str(), &expected)) return 2;
+        for (int fd = 3; fd < 256; ++fd) {
+            struct stat actual{};
+            if (!fstat(fd, &actual) && actual.st_ino == expected.st_ino && actual.st_dev == expected.st_dev)
+                return 3;
+        }
+        return 0;
+    }
+    if (mode != "helper" || argc != 4) return 2;
+    const std::string kind = argv[3];
+    if (kind == "marker") {
+        const char* marker = getenv("LSCHED_RESERVATION");
+        if (!marker) return 3;
+        write(argv[2], marker);
+        std::this_thread::sleep_for(8s);
+        return 0;
+    }
+    const auto child = fork();
+    if (child < 0) return 3;
+    if (!child) {
+        if (setsid() < 0) _exit(3);
+        const auto detached = fork();
+        if (detached) _exit(detached < 0 ? 3 : 0);
+        if (kind == "drop") close(71);
+        if (kind == "ignore") signal(SIGTERM, SIG_IGN);
+        write(argv[2], std::to_string(getpid()));
+        std::this_thread::sleep_for(kind == "ignore" ? 10s : 1900ms);
+        _exit(0);
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    return status;
+}
+
+void caps()
+{
+    Fixture f;
+    const auto resident = f.start(sleep_job("4", "unresolved", {"--mem", "6GiB"}));
+    const auto guard = f.from_queue(1, "guard");
+    const auto launcher = f.from_queue(1, "launcher");
+    const auto state = f.root / "live/1/record";
+    const auto original = read(state);
+    write(state, "malformed");
+    expect(signal_to(guard, SIGKILL), "race supervisor loss");
+    f.wait(resident);
+    std::vector<std::size_t> jobs;
+    for (int i = 0; i < 50; ++i)
+        jobs.push_back(f.start(sleep_job("0.1", "race-" + std::to_string(i))));
+    until([&] { return contains(read(f.children[jobs.front()].log), "corrupt-state"); },
+          "race behind corrupt live owner");
+    write(state, original);
+    for (const auto job : jobs) {
+        const auto [rc, text] = f.wait(job);
+        expect(rc == 0 && contains(text, "ADMIT"), "race admission " + text);
+    }
+    const auto history = f.output({"history"});
+    expect(occurrences(history, "\tADMIT\t") == 51 && occurrences(history, "\tEND\t") == 50, "lost admission or release");
+    for (std::istringstream lines(history); lines;) {
+        std::string line;
+        std::getline(lines, line);
+        if (!contains(line, "\tADMIT\t")) continue;
+        const auto n = line.find("booked_cpu=");
+        expect(n != line.npos && std::atoi(line.c_str() + n + 11) < 12, "CPU overcommit");
+        const auto memory = line.find("booked_GiB=");
+        expect(memory != line.npos && std::atof(line.c_str() + memory + 11) <= 16.0 - .125,
+               "memory overcommit");
+    }
+    expect(contains(f.output({"queue"}), "booked_cpu=1 booked_GiB=6"), "unresolved charge was lost");
+    until([&] { return !same(launcher); }, "race orphan completed locally");
+    f.output({"reconcile", "1", "--proof", "fixture independently tracked the only launcher through exit"});
+    expect(contains(f.output({"queue"}), "booked_cpu=0"), "leaked normal charge");
+    std::cout << "I1/I5 50 admissions through guard loss and corruption; caps and event counts\n";
+}
+
+void classes()
+{
+    Fixture f;
+    auto timing1 = f.start(sleep_job("1.3", "timing-one", {"-p", "timing", "-t", "4s"}));
+    f.from_queue(1, "launcher");
+    auto timing2 = f.start(sleep_job(".1", "timing-two", {"-p", "timing", "-t", "4s"}));
+    until([&] { return contains(read(f.children[timing2].log), "timing-slots"); }, "timing slot");
+    expect(f.wait(timing1).first == 0 && f.wait(timing2).first == 0, "timing execution");
+    write(f.root / "priority.txt", "baseline local\n");
+    auto baseline = f.start(sleep_job("3", "baseline", {"-p", "baseline", "-t", "2s"}));
+    const auto guard = f.from_queue(3, "guard");
+    const auto launch = f.from_queue(3, "launcher");
+    expect(signal_to(guard, SIGKILL), "kill baseline supervisor");
+    auto later = f.start(sleep_job(".1", "after-baseline"));
+    until([&] { return contains(read(f.children[later].log), "baseline-exclusive"); }, "baseline exclusion");
+    expect(f.wait(baseline).first != 0, "orphan baseline front status");
+    until([&] { return !same(launch); }, "orphan baseline original sleep end");
+    const auto q = f.output({"queue"});
+    expect(contains(q, "3 ORPHAN-UNCERTAIN baseline") && contains(q, "baseline=1"), "orphan baseline failed closed");
+    f.output({"reconcile", "3", "--proof", "fixture launcher exited and all known startup actors terminated"});
+    expect(f.wait(later).first == 0, "admission after baseline reconciliation");
+    const auto history = f.output({"history"});
+    const auto baseline_start = history.find("\tSTART\t3\t");
+    expect(baseline_start != history.npos, "missing baseline start evidence");
+    const auto start = history.substr(baseline_start, history.find('\n', baseline_start) - baseline_start);
+    const auto load = start.find("load1=");
+    expect(load != start.npos && contains(start, "baseline-loaded") == (std::atof(start.c_str() + load + 6) > 3),
+           "baseline load marker");
+    std::cout << "I2 concurrent timing and past-limit orphan baseline exclusion\n";
+}
+
+void drain_lost()
+{
+    Fixture f;
+    write(f.root / "priority.txt", "baseline calibration\n");
+    const auto bounded = f.start(sleep_job("9", "bounded", {"-t", "10s"}));
+    const auto guard = f.from_queue(1, "guard");
+    f.from_queue(1, "launcher");
+    auto baseline = f.start(sleep_job(".1", "calibration",
+                            {"-p", "baseline", "-t", "1m", "--lane", "calibration"}));
+    until([&] { return contains(read(f.children[baseline].log), "drain"); }, "baseline drain armed");
+    const auto ordinary = f.start(sleep_job(".1", "unlimited"));
+    until([&] { return contains(read(f.children[ordinary].log), "drain"); }, "unlimited backfill held");
+    expect(signal_to(guard, SIGSTOP), "lose limit enforcement");
+    expect(f.wait(ordinary).first == 0, "lost enforcement kept drain armed");
+    expect(signal_to(guard, SIGCONT), "resume supervisor");
+    f.output({"cancel", "1"});
+    expect(f.wait(bounded).first != 0 && f.wait(baseline).first == 0, "drain after enforcement restored");
+    std::cout << "I8 finite drain arms, unlimited backfill waits and stopped supervision disarms it\n";
+}
+
+void helpers()
+{
+    for (const std::string mode : {"keep", "drop"}) {
+        Fixture f;
+        const auto actor_file = (f.root / "helper").string();
+        const Args payload{self, "helper", actor_file, mode};
+        if (mode == "keep") f.certify(payload);
+        const auto job = f.start({"run", "--disk", "0", "--", self, "helper", actor_file, mode});
+        until([&] { return !read(actor_file).empty(); }, "detached helper");
+        const auto helper = process(std::atoi(read(actor_file).c_str()));
+        expect(helper.pid, "helper identity");
+        f.known.push_back(helper);
+        if (mode == "drop") {
+            expect(f.wait(job).first == 0, "uncovered direct launcher");
+            expect(same(helper) && contains(f.output({"queue"}), "ORPHAN-UNCERTAIN"), "uncovered helper lost its charge");
+            expect(f.cmd({"reconcile", "1", "--proof", ""}).first != 0, "missing required attestation");
+        } else {
+            expect(contains(f.output({"queue"}), "booked_cpu=1"), "detached holder lost its charge");
+            expect(f.wait(job).first == 0, "covered helper drain");
+            expect(contains(f.output({"queue"}), "booked_cpu=0"), "covered helper closure did not release");
+        }
+        until([&] { return !same(helper); }, "helper exit");
+        if (mode == "drop") f.output({"reconcile", "1", "--proof", "fixture observed detached helper exit"});
+    }
+    std::cout << "I3/I4 detached helper with and without token and explicit reconciliation\n";
+}
+
+void attachment()
+{
+    for (const std::string point : {"attach-before-open", "attach-before-lock", "attach-before-exec"}) {
+        Fixture f;
+        const auto mark = (f.root / "marker").string();
+        auto job = f.start({"run", "--disk", "0", "--", self, "helper", mark, "marker"});
+        until([&] { return !read(mark).empty(); }, "launcher marker");
+        auto attacher = f.start({"attach", "--", self, "emit", (f.root / "payload").string()},
+                                {{"LSCHED_RESERVATION", read(mark)}, {"LSCHED_TEST_POINT", point}});
+        f.hit(point);
+        const auto launch = f.from_queue(1, "launcher");
+        const auto guard = f.from_queue(1, "guard");
+        expect(signal_to(guard, SIGKILL) && signal_to(launch, SIGKILL), "kill fixture owners");
+        f.wait(job);
+        until([&] { return !same(launch); }, "fixture launcher stopped");
+        if (point == "attach-before-exec") {
+            expect(f.cmd({"reconcile", "1", "--proof", "fixture attempted while attached"}).first != 0,
+                   "retired through an attached token");
+        } else {
+            f.output({"reconcile", "1", "--proof", "launcher stopped; independent fixture attach is paused before SH"});
+        }
+        f.resume(point);
+        const auto [rc, log] = f.wait(attacher);
+        expect((rc == 0) == (point == "attach-before-exec"), "late attach result " + log);
+        expect(fs::exists(f.root / "payload") == (point == "attach-before-exec"), "retired payload entered");
+        if (point == "attach-before-exec")
+            f.output({"reconcile", "1", "--proof", "attached fixture payload exited"});
+    }
+    std::cout << "I6 attach before open/lock and holding SH before payload exec\n";
+}
+
+void transitions()
+{
+    for (const std::string point : {"waiter-staged", "enqueued", "admission-staged", "admitted",
+                                    "guard-ready", "authorized", "guard-go", "before-fork", "forked",
+                                    "running", "before-exec", "terminal", "terminal-history"}) {
+        Fixture f;
+        auto j = f.start(sleep_job(".2", "transition"), {{"LSCHED_TEST_POINT", point}});
+        const auto victim = f.hit(point);
+        expect(signal_to(victim, SIGKILL), "kill at " + point);
+        const auto result = f.wait(j);
+        auto q = f.output({"queue"});
+        const auto h = f.output({"history"});
+        const auto ends = occurrences(h, "\tEND\t");
+        expect(ends <= 1, "duplicate terminal decision " + point);
+        if (point == "terminal" || point == "terminal-history")
+            expect(ends == 1 && contains(q, "booked_cpu=0"), "commit replay " + point + result.second);
+        if (point == "authorized" || point == "guard-go" || point == "before-fork" || point == "forked" || point == "running")
+            expect(contains(q, "booked_cpu=1"), "armed startup lost its charge " + point);
+        if (point == "before-exec")
+            expect(!contains(q, "WAITING"), "start ledger inconsistent " + point);
+        expect(f.cmd(sleep_job(".05", "can-progress")).first == 0, "independent admission after " + point);
+    }
+    std::cout << "I5/I6/I12 13 kill points through startup, publication and terminal replay\n";
+}
+
+void recovery_transitions()
+{
+    {
+        Fixture f;
+        auto job = f.start(sleep_job("8", "orphan-replay"));
+        const auto guard = f.from_queue(1, "guard");
+        const auto launcher = f.from_queue(1, "launcher");
+        expect(signal_to(guard, SIGKILL), "lose supervisor before orphan publication");
+        f.wait(job);
+        for (const auto* state : {"ORPHAN-ACCOUNTED", "ORPHAN-UNCERTAIN"}) {
+            const auto observer = f.start({"queue"}, {{"LSCHED_TEST_POINT", "orphan-history"}});
+            expect(signal_to(f.hit("orphan-history"), SIGKILL), "interrupt orphan accounting");
+            f.wait(observer);
+            const auto q = f.output({"queue"});
+            expect(contains(q, state) && contains(q, "booked_cpu=1"), "orphan replay lost its charge");
+            fs::remove(f.root / "hit-orphan-history");
+            if (std::string_view(state) == "ORPHAN-ACCOUNTED") {
+                expect(signal_to(launcher, SIGKILL), "remove live orphan holder");
+                until([&] { return !same(launcher); }, "orphan holder exit");
+            }
+        }
+        expect(occurrences(f.output({"history"}), "\tORPHAN\t") == 2, "duplicate orphan event");
+        f.output({"reconcile", "1", "--proof", "fixture tracked the sole launcher to its exit"});
+    }
+    {
+        Fixture f;
+        const auto req = sleep_job(".08", "ticket-replay");
+        auto waiter = f.start(req, {{"LSCHED_FIXTURE_DISK", "HOLD"}, {"LSCHED_TEST_POINT", "waiting"}});
+        expect(signal_to(f.hit("waiting"), SIGKILL), "interrupt waiting owner");
+        f.wait(waiter);
+        const auto reaper = f.start({"queue"}, {{"LSCHED_TEST_POINT", "ticket-history"}});
+        expect(signal_to(f.hit("ticket-history"), SIGKILL), "interrupt ticket publication");
+        f.wait(reaper);
+        expect(contains(f.output({"queue"}), "1 TICKET"), "ticket replay");
+        waiter = f.start(req, {{"LSCHED_TEST_POINT", "reattach-history"}});
+        expect(signal_to(f.hit("reattach-history"), SIGKILL), "interrupt acknowledged reattach");
+        f.wait(waiter);
+        expect(contains(f.output({"queue"}), "1 TICKET"), "interrupted reattach changed sequence");
+        expect(contains(f.output(req), "ADMIT 1"), "restored sequence failed");
+    }
+    std::cout << "I5/I9/I12 orphan, ticket and reattach event replay after observer or waiter loss\n";
+}
+
+void corrupt()
+{
+    Fixture f;
+    auto job = f.start(sleep_job("2", "corrupt"));
+    const auto launcher = f.from_queue(1, "launcher");
+    const auto guard = f.from_queue(1, "guard");
+    const auto path = f.root / "live/1/record";
+    const auto original = read(path);
+    write(path, "malformed");
+    expect(contains(f.output({"queue"}), "ORPHAN-UNCERTAIN unreadable-record"), "malformed held record was ignored");
+    expect(signal_to(guard, SIGKILL) && signal_to(launcher, SIGKILL), "remove test holders");
+    f.wait(job);
+    until([&] { return !same(launcher); }, "launcher exited");
+    expect(contains(f.output({"queue"}), "HOLD corrupt-state"), "malformed free record was ignored");
+    auto plausible = original;
+    const auto first_field = plausible.find('\n') + 1;
+    const auto status = plausible.find(' ', plausible.find(' ', first_field) + 1) + 1;
+    plausible[status] = '5';
+    write(path, plausible);
+    expect(contains(f.output({"queue"}), "HOLD corrupt-state"), "plausible corrupt terminal record was trusted");
+    write(path, original);
+    expect(contains(f.output({"queue"}), "ORPHAN-UNCERTAIN"), "free token silently freed a charge");
+    f.output({"reconcile", "1", "--proof", "restored record and verified the only launcher ended"});
+    expect(contains(f.output({"queue"}), "booked_cpu=0"), "reconciliation failed");
+    std::cout << "I1/I10 held and free corruption and charged token loss\n";
+}
+
+void tickets()
+{
+    Fixture f;
+    auto blocker = f.start(sleep_job("4", "block", {"-c", "12"}));
+    f.from_queue(1, "launcher");
+    auto a = f.start(sleep_job(".1", "a", {"--lane", "a"}), {{"LSCHED_TEST_POINT", "waiting"}});
+    const auto stopped = f.hit("waiting");
+    expect(signal_to(stopped, SIGSTOP), "stop ticket owner");
+    expect(contains(f.output({"queue"}, {{"LSCHED_TEST_TICK", "59000000000"}}), "2 WAITING"),
+           "live waiter expired less than 60 seconds after heartbeat");
+    const auto q = f.output({"queue"}, {{"LSCHED_TEST_TICK", "61000000000"}});
+    expect(contains(q, "2 TICKET"), "expired waiter still eligible");
+    expect(signal_to(stopped, SIGKILL), "kill ticket owner");
+    f.wait(a);
+    auto reattach = f.start(sleep_job(".1", "a", {"--lane", "a"}));
+    until([&] { return contains(read(f.children[reattach].log), "HOLD 2"); }, "same ticket ID on reattach");
+    auto b = f.start(sleep_job(".1", "b", {"--lane", "b"}));
+    until([&] { return contains(read(f.children[b].log), "cpu"); }, "queue contender");
+    write(f.root / "priority.txt", "b\na\n");
+    expect(f.cmd(sleep_job(".1", "a", {"--lane", "a"})).first != 0, "duplicate ticket attachment");
+    const auto r0 = f.wait(blocker), r1 = f.wait(b), r2 = f.wait(reattach);
+    expect(r0.first == 0 && r1.first == 0 && r2.first == 0, "priority or reattach failed " + r0.second + r1.second + r2.second);
+    const auto h = f.output({"history"});
+    expect(h.find("\tADMIT\t3\t") < h.find("\tADMIT\t2\t"), "priority edit was not applied");
+    expect(occurrences(h, "\tREATTACH\t") == 1, "ticket reattach count");
+    fs::remove(f.root / "go-waiting");
+    fs::remove(f.root / "hit-waiting");
+    auto dead = f.start(sleep_job(".1", "dead"), {{"LSCHED_FIXTURE_DISK", "HOLD"}, {"LSCHED_TEST_POINT", "waiting"}});
+    expect(signal_to(f.hit("waiting"), SIGKILL), "kill held, unadmitted waiter");
+    f.wait(dead);
+    expect(contains(f.output({"queue"}), "4 TICKET"), "dead waiter's ticket missing");
+    expect(contains(f.output({"queue"}, {{"LSCHED_TEST_TICK", "3540000000000"}}), "4 TICKET"), "ticket expired before 60 minutes");
+    expect(!contains(f.output({"queue"}, {{"LSCHED_TEST_TICK", "3660000000000"}}), "4 TICKET"), "expired ticket still retained");
+    std::cout << "I8/I9 age decisions in core; stop, expiry, priority edit and unique reattach in CLI\n";
+}
+
+void lifecost()
+{
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        Fixture f;
+        if (scenario == 0) write(f.root / "priority.txt", "LIFECOST\nFACEMASK\nFORCESHADOW\nGEOMSELECT\n");
+        if (scenario == 2) write(f.root / "priority.txt", "FACEMASK\nFORCESHADOW\nGEOMSELECT\nLIFECOST\n");
+        const auto ordinary = f.start(sleep_job("30", "cpu-filler", {"-c", "11"}));
+        f.from_queue(1, "launcher");
+        const auto incumbent = f.start(sleep_job("1.5", "timing-incumbent", {"-p", "timing", "-t", "1m"}));
+        f.from_queue(2, "launcher");
+        const auto protected_job = f.start(sleep_job(".05", "protected-block",
+                            {"--lane", "LIFECOST", "-p", "timing", "-t", "10m", "--mem", "3.5GiB"}));
+        until([&] { return contains(read(f.children[protected_job].log), "HOLD 3 cpu"); }, "LIFECOST queued");
+        std::vector<std::size_t> peers;
+        for (const std::string lane : {"FACEMASK", "FORCESHADOW", "GEOMSELECT"})
+            peers.push_back(f.start({"peer-loop", binary, lane}, {}, self));
+        expect(f.wait(incumbent).first == 0 && f.wait(protected_job).first == 0, "LIFECOST did not start");
+        for (const auto peer : peers) expect(f.wait(peer).first == 0, "competitor failed");
+        f.output({"cancel", "1"});
+        f.wait(ordinary);
+        const auto history = f.output({"history"});
+        const auto grant = history.find("\tADMIT\t3\tLIFECOST\t");
+        expect(grant != history.npos, "protected booking missing");
+        const auto prior = history.substr(0, grant);
+        const auto bypass = occurrences(prior, "\tADMIT\t") - 2;
+        expect(scenario == 2 ? bypass <= 4 : bypass == 0, "LIFECOST priority or ageing failed");
+        expect(contains(history, "WAIT\tLIFECOST\tcpu\t"), "LIFECOST hold interval missing from history");
+    }
+    std::cout << "I8 LIFECOST three resubmitting lanes, 11 declared CPUs, first-slot priority and bounded ageing\n";
+}
+
+void lifecycle()
+{
+    Fixture f;
+    auto blocker = f.start(sleep_job("7", "resident"));
+    const auto guard = f.from_queue(1, "guard");
+    const auto launcher = f.from_queue(1, "launcher");
+    expect(f.cmd({"cancel", "1"}, {{"LSCHED_TEST_BAD_VERSION", "1"}}).first != 0 && same(guard),
+           "stale audit token signalled a supervisor");
+    expect(f.cmd({"run", "--", self, "lock-fd"}).first == 0, "transaction FD leaked across exec");
+    f.output({"reconcile", "2", "--proof", "fixture leaf exited"});
+    auto blocked = f.start(sleep_job(".1", "disk"), {{"LSCHED_FIXTURE_DISK", "HOLD"}, {"LSCHED_TEST_POINT", "waiting"}});
+    const auto waiter = f.hit("waiting");
+    expect(contains(read(f.children[blocked].log), "fixture"), "disk HOLD absent");
+    expect(f.cmd(sleep_job(".1", "independent")).first == 0, "disk hold impeded independent job");
+    expect(signal_to(waiter, SIGKILL), "stop disk waiter");
+    f.wait(blocked);
+    const auto nested = f.cmd({"run", "--", self, "ordered", binary});
+    expect(nested.first == 0 && contains(nested.second, "nested under"), "nested run " + nested.second);
+    auto adjacent = f.start(sleep_job("2", "adjacent"));
+    until([&] { return contains(read(f.children[adjacent].log), "ADMIT"); }, "adjacent job");
+    f.output({"cancel", "1"});
+    expect(f.wait(blocker).first != 0 && !same(launcher), "normal cancel failed");
+    expect(f.wait(adjacent).first == 0, "cancel affected adjacent job");
+    std::cout << "I4/I11/I13 stale signal version, FD containment, disk gate, nesting and scoped cancel\n";
+}
+
+void migration()
+{
+    Fixture f;
+    const auto calendar = f.root / "legacy-data";
+    const auto enabled = f.root / "legacy-enabled";
+    write(enabled, "legacy accepting");
+    const auto old = f.cmd({"run", "--", self, "legacy", f.root.string()});
+    expect(old.first == 0 && contains(read(calendar), "legacy fixture row"), "legacy fixture before cutover");
+    f.output({"reconcile", "1", "--proof", "fixture legacy writer exited"});
+    const int fd = open(calendar.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+    expect(fd >= 0, "open concurrent legacy append");
+    write(f.root / "rewrite", "rewritten legacy row\n");
+    fs::rename(f.root / "rewrite", calendar);
+    expect(::write(fd, "lost append\n", 12) == 12 && !close(fd), "concurrent append");
+    expect(!contains(read(calendar), "lost append"), "legacy lost-append control");
+    fs::remove(enabled);
+    const auto blocked = f.cmd({"run", "--", self, "legacy", f.root.string()});
+    expect(blocked.first == 75 && !contains(read(calendar), "legacy fixture row"), "old fixture writer still active");
+    f.output({"reconcile", "2", "--proof", "old fixture writer rejected and exited"});
+    expect(f.cmd(sleep_job(".01", "post-cutover")).first == 0, "single authoritative writer");
+    std::cout << "I7 temporary coordinated cutover and old-inode lost append control\n";
+}
+
+void teardown()
+{
+    {
+        Fixture f;
+        const auto marker = (f.root / "escape").string();
+        auto job = f.start({"run", "-t", "2s", "--", self, "helper", marker, "ignore"});
+        until([&] { return !read(marker).empty(); }, "TERM-ignoring escape");
+        const auto helper = process(std::atoi(read(marker).c_str()));
+        f.known.push_back(helper);
+        expect(helper.pid, "missing escape process");
+        expect(f.wait(job).first != 0, "deadline did not request escalation");
+        until([&] { return !same(helper); }, "TERM-ignoring escape received KILL");
+        const auto q = f.output({"queue"});
+        expect(contains(q, "ORPHAN-UNCERTAIN"), "unknown launch closure released after teardown");
+        f.output({"reconcile", "1", "--proof", "test gate confirmed escaped process exited after KILL"});
+    }
+    {
+        Fixture f;
+        const auto job = f.cmd(sleep_job(".05", "no-visibility"), {{"LSCHED_TEST_HIDE_PROCESSES", "1"}});
+        expect(job.first == 0 && contains(f.output({"queue"}), "ORPHAN-UNCERTAIN"), "incomplete visibility released charge");
+        f.output({"reconcile", "1", "--proof", "fixture observed local leaf exit through waitpid"});
+    }
+    {
+        Fixture f;
+        const auto stopped = f.start({"queue"}, {{"LSCHED_TEST_POINT", "transaction"}});
+        const auto actor = f.hit("transaction");
+        expect(signal_to(actor, SIGSTOP), "stop transaction holder");
+        const auto waiting = f.start(sleep_job(".05", "after-lock"));
+        std::this_thread::sleep_for(150ms);
+        expect(!contains(read(f.children[waiting].log), "ADMIT"), "admitted through stopped transaction");
+        expect(signal_to(actor, SIGKILL), "kill transaction holder");
+        expect(f.wait(stopped).first != 0 && f.wait(waiting).first == 0, "kernel failed to release transaction");
+    }
+    std::cout << "I10/I11/I13 restricted visibility, escaped TERM-ignoring child and transaction-owner loss\n";
+}
+
+void mpi_matrix(const std::string& launcher, const std::string& rank, const std::string& interposer)
+{
+    for (const std::string arm : {"natural", "term", "int", "kill", "guard-only", "front-only",
+                                  "guard-launcher", "pre0", "pre1", "late", "single-rank", "helper",
+                                  "before-open", "before-lock"}) {
+        Fixture f;
+        const bool preattach = arm == "before-open" || arm == "before-lock";
+        const bool partial = preattach || arm == "pre0" || arm == "pre1" || arm == "late";
+        Args payload{self, "launch-mpi", launcher, "-n", "2", "-x", "LSCHED_RESERVATION",
+                     "-x", "SC_MPI_SECS"};
+        Env env{{"LSCHED_FIXTURE_CWD", "1"}, {"SC_MPI_SECS", "2"}};
+        if (partial) {
+            env["SC_FORK_EDGE"] = arm == "pre0" ? "1" : "2";
+            env["LSCHED_FIXTURE_INTERPOSER"] = interposer;
+        }
+        if (preattach) {
+            env["LSCHED_TEST_POINT"] = "attach-" + arm;
+            payload.insert(payload.end(), {"-x", "LSCHED_TEST_POINT"});
+        }
+        if (arm == "helper") {
+            env["SC_HELPER"] = "1";
+            payload.insert(payload.end(), {"-x", "SC_HELPER"});
+        }
+        payload.insert(payload.end(), {binary, "attach", "--", rank, "1"});
+        f.certify(payload);
+        Args job{"run", "-n", "2", "--mem", "0.2GiB", "--disk", "0", "-t", "9s", "--"};
+        job.insert(job.end(), payload.begin(), payload.end());
+        const auto front = f.start(job, env);
+        std::cout << "MPI " << arm << ' ' << std::flush;
+        const auto l = f.from_queue(1, "launcher");
+        const auto g = f.from_queue(1, "guard");
+        auto actor_marker = [&](const std::string& name) {
+            pid_t pid = 0;
+            until([&] { std::istringstream in(read(f.root / name)); return bool(in >> pid); }, name, 8);
+            const auto p = process(pid);
+            expect(p.pid, "missing MPI test actor " + name);
+            f.known.push_back(p);
+            return p;
+        };
+        if (partial) {
+            actor_marker("before-fork-1");
+            if (arm != "pre0") {
+                expect(signal_to(l, SIGCONT), "advance launcher to fork 2");
+                actor_marker("before-fork-2");
+                if (preattach) f.hit("attach-" + arm);
+                else actor_marker("entered.0");
+            }
+            expect(signal_to(l, SIGKILL), "stop partially started launcher");
+            if (preattach || arm == "late") expect(signal_to(g, SIGKILL), "lose partial startup supervisor");
+            expect(contains(f.output({"queue"}), "booked_cpu=2"), "partial startup lost its charge");
+            if (preattach) f.resume("attach-" + arm);
+        } else {
+            const auto rank0 = actor_marker("entered.0");
+            actor_marker("entered.1");
+            until([&] {
+                return contains(read(f.root / "rank.0.log"), "after_allreduce=0")
+                    && contains(read(f.root / "rank.1.log"), "after_allreduce=0");
+            }, "initial collectives", 8);
+            for (const auto name : {"rank.0.log", "rank.1.log"})
+                expect(contains(read(f.root / name), "fd71=0"), "MPI rank did not inherit the attached token");
+            if (arm == "guard-only" || arm == "guard-launcher")
+                expect(signal_to(g, SIGKILL), "lose MPI supervisor");
+            if (arm == "front-only") expect(signal_to(f.children[front].process, SIGKILL), "lose MPI front");
+            if (arm == "single-rank") expect(signal_to(rank0, SIGKILL), "lose one MPI rank");
+            if (arm == "term" || arm == "int" || arm == "kill" || arm == "guard-launcher")
+                expect(signal_to(l, arm == "term" ? SIGTERM : arm == "int" ? SIGINT : SIGKILL), "signal MPI launcher");
+            if (arm == "helper") {
+                write(f.root / "allow-helper", "go");
+                actor_marker("helper");
+            }
+            expect(contains(f.output({"queue"}), "booked_cpu=2") || arm == "term" || arm == "int",
+                   "live MPI lost its charge");
+        }
+        const auto outcome = f.wait(front);
+        if (arm == "natural" || arm == "helper")
+            expect(outcome.first == 0, "MPI launcher failed " + outcome.second);
+        for (const auto p : f.known) {
+            if (arm == "natural" || arm == "helper" || arm == "front-only")
+                until([&] { return !same(p); }, "natural MPI actor exit", 8);
+            else if (same(p)) signal_to(p, SIGKILL);
+        }
+        for (const auto p : f.known) until([&] { return !same(p); }, "MPI actor cleanup", 8);
+        const auto q = f.output({"queue"});
+        if (arm == "natural" || arm == "helper" || arm == "front-only") {
+            expect(contains(q, "booked_cpu=0"), "complete MPI drain did not release");
+        } else if (contains(q, "booked_cpu=2")) {
+            f.output({"reconcile", "1", "--proof", "fixture confirmed all local launcher, rank, helper and startup actors exited"});
+        }
+        if (preattach) expect(!fs::exists(f.root / "entered.0"), "unverified late rank entered MPI");
+        std::cout << "passed\n";
+    }
+}
+
+void faults()
+{
+    Fixture f;
+    const auto full = f.cmd(sleep_job(".05", "cannot-store"), {{"LSCHED_TEST_FULL", "pending"}});
+    expect(full.first != 0 && contains(full.second, "No space left"), "full store injected");
+    expect(!contains(f.output({"queue"}), "WAITING"), "failed enqueue exposed waiter");
+    auto job = f.start(sleep_job("5", "boot"));
+    const auto guard = f.from_queue(2, "guard");
+    const auto launch = f.from_queue(2, "launcher");
+    expect(signal_to(guard, SIGKILL) && signal_to(launch, SIGKILL), "remove all holders");
+    f.wait(job);
+    until([&] { return !same(launch); }, "all holders ended");
+    expect(contains(f.output({"queue"}, {{"LSCHED_TEST_WALL", "-3600"}}), "ORPHAN-UNCERTAIN"),
+           "clock step or current-boot token loss released a reservation");
+    expect(contains(f.output({"queue"}, {{"LSCHED_TEST_BOOT", "different-fixture-boot"}}), "booked_cpu=0"),
+           "certified local reboot did not release");
+    expect(f.cmd(sleep_job(".01", "after-boot"), {{"LSCHED_TEST_WALL", "-86400"}}).first == 0, "start after clock step");
+    expect(contains(f.output({"history"}), "3-1-ADMIT"), "sequence rolled back");
+    std::cout << "I12 ENOSPC write error, wall steps, all holders lost and verified different boot\n";
+}
+}
+
+int main(int argc, char** argv)
+{
+    if (fs::path(argv[0]).filename() == "machine-disk-gate") {
+        const bool hold = std::getenv("LSCHED_FIXTURE_DISK");
+        std::cout << "DISK fixture " << (hold ? "hold" : "admit") << '\n';
+        return hold ? 1 : 0;
+    }
+    if (argc > 1 && (std::string_view(argv[1]) == "helper" || std::string_view(argv[1]) == "emit"
+                     || std::string_view(argv[1]) == "lock-fd" || std::string_view(argv[1]) == "launch-mpi"
+                     || std::string_view(argv[1]) == "ordered" || std::string_view(argv[1]) == "legacy"
+                     || std::string_view(argv[1]) == "peer-loop")) return actor(argc, argv);
+    try {
+        expect(argc == 2 || (argc == 6 && std::string_view(argv[2]) == "--mpi"),
+               "usage: integration path/to/lsched-test [--mpi prterun rank interposer]");
+        binary = fs::absolute(argv[1]).string();
+        self = fs::absolute(argv[0]).string();
+        std::cout << std::unitbuf;
+        if (argc == 6) {
+            mpi_matrix(fs::absolute(argv[3]).string(), fs::absolute(argv[4]).string(), fs::absolute(argv[5]).string());
+            return 0;
+        }
+        caps();
+        classes();
+        drain_lost();
+        helpers();
+        attachment();
+        transitions();
+        recovery_transitions();
+        corrupt();
+        tickets();
+        lifecost();
+        lifecycle();
+        migration();
+        teardown();
+        faults();
+    } catch (const std::exception& e) {
+        std::cerr << "integration: " << e.what() << '\n';
+        return 1;
+    }
+}

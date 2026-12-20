@@ -14,7 +14,7 @@ constexpr std::uint64_t gib = 1ULL << 30;
 enum class Class { job, timing, baseline };
 enum class State { waiting, prelaunch, running, accounted, uncertain, released };
 enum class Reason {
-    ready, missing, invalid, disk, pressure, corrupt, unauthorized, baseline,
+    ready, missing, invalid, retry, disk, pressure, corrupt, unauthorized, baseline,
     cpu, memory, large, timing, priority, drain
 };
 
@@ -24,7 +24,7 @@ struct Request {
     unsigned cpu = 1;
     Tick limit = 0;
     Tick estimate = 0;
-    bool covered = false;
+    bool enforceable = false;
 };
 struct Config {
     std::uint64_t bytes = 16 * gib;
