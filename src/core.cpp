@@ -1,0 +1,177 @@
+#include "core.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <tuple>
+#include <vector>
+
+namespace lsched {
+bool charged(State state)
+{
+    return state != State::waiting && state != State::released;
+}
+
+bool valid(const Config& cfg, const Request& q)
+{
+    return (q.kind == Class::job || q.kind == Class::timing || q.kind == Class::baseline)
+        && q.bytes && q.bytes <= cfg.bytes && q.cpu && q.cpu <= cfg.cpu
+        && q.estimate >= 0 && q.limit >= 0
+        && (q.kind == Class::job || (q.limit && q.limit <= 900 * second));
+}
+
+void add(Totals& t, const Config& cfg, const Request& q)
+{
+    t.bytes += std::min(q.bytes, std::numeric_limits<std::uint64_t>::max() - t.bytes);
+    t.cpu += std::min(q.cpu, std::numeric_limits<unsigned>::max() - t.cpu);
+    t.large += q.bytes >= cfg.large;
+    t.timing += q.kind == Class::timing;
+    t.baseline += q.kind == Class::baseline;
+    ++t.jobs;
+}
+
+std::string_view name(Class value)
+{
+    switch (value) {
+    case Class::job: return "job";
+    case Class::timing: return "timing";
+    case Class::baseline: return "baseline";
+    }
+    return "unknown";
+}
+std::string_view name(State value)
+{
+    switch (value) {
+    case State::waiting: return "WAITING";
+    case State::prelaunch: return "ADMITTED-PRELAUNCH";
+    case State::running: return "RUNNING";
+    case State::accounted: return "ORPHAN-ACCOUNTED";
+    case State::uncertain: return "ORPHAN-UNCERTAIN";
+    case State::released: return "RELEASED";
+    }
+    return "unknown";
+}
+std::string_view name(Reason value)
+{
+    switch (value) {
+    case Reason::ready: return "ready";
+    case Reason::missing: return "ineligible-waiter";
+    case Reason::invalid: return "invalid-request";
+    case Reason::disk: return "disk";
+    case Reason::pressure: return "memory-pressure";
+    case Reason::corrupt: return "corrupt-state";
+    case Reason::unauthorized: return "baseline-authorization";
+    case Reason::baseline: return "baseline-exclusive";
+    case Reason::cpu: return "cpu";
+    case Reason::memory: return "GiB";
+    case Reason::large: return "two-jobs-at-least-6GiB";
+    case Reason::timing: return "timing-slots";
+    case Reason::priority: return "priority";
+    case Reason::drain: return "drain";
+    }
+    return "unknown";
+}
+
+namespace {
+Reason fits(const Config& cfg, const Totals& t, const Request& q)
+{
+    if (t.baseline || (q.kind == Class::baseline && t.jobs)) return Reason::baseline;
+    if (t.cpu > cfg.cpu - q.cpu) return Reason::cpu;
+    if (t.bytes > cfg.bytes - q.bytes) return Reason::memory;
+    if (t.large && q.bytes >= cfg.large) return Reason::large;
+    if (q.kind == Class::timing && t.timing >= cfg.timing) return Reason::timing;
+    return Reason::ready;
+}
+
+bool mature(const Config& cfg, const Waiter& w)
+{
+    if (w.request.kind == Class::baseline) return true;
+    return w.age >= (w.request.kind == Class::timing ? cfg.timing_age : cfg.job_age);
+}
+
+std::optional<Tick> projected(const Config& cfg, Totals totals,
+                              std::span<const Reservation* const> deadlines,
+                              const Request& q, Tick now)
+{
+    if (fits(cfg, totals, q) == Reason::ready) return now;
+    for (std::size_t i = 0; i < deadlines.size();) {
+        const Tick end = *deadlines[i]->enforceable_end;
+        do {
+            const auto& r = deadlines[i++]->request;
+            totals.bytes -= r.bytes;
+            totals.cpu -= r.cpu;
+            totals.large -= r.bytes >= cfg.large;
+            totals.timing -= r.kind == Class::timing;
+            totals.baseline -= r.kind == Class::baseline;
+            --totals.jobs;
+        } while (i < deadlines.size() && deadlines[i]->enforceable_end == end);
+        if (fits(cfg, totals, q) == Reason::ready) return end;
+    }
+    return {};
+}
+}
+
+Decision decide(const Config& cfg, std::span<const Reservation> reservations,
+                std::span<const Waiter> waiters, Id contender,
+                const Observations& obs, std::optional<Drain> previous)
+{
+    auto hold = [](Reason reason) { return Decision{Decision::hold, reason, {}}; };
+    if (!obs.store_ok) return hold(Reason::corrupt);
+    Totals totals;
+    std::vector<const Reservation*> deadlines;
+    for (const auto& r : reservations) {
+        if (!charged(r.state)) continue;
+        if (!valid(cfg, r.request)) return hold(Reason::corrupt);
+        add(totals, cfg, r.request);
+        if (r.state == State::running && r.enforceable_end > obs.now)
+            deadlines.push_back(&r);
+    }
+    if (totals.bytes > cfg.bytes || totals.cpu > cfg.cpu || totals.large > 1
+        || totals.timing > cfg.timing || (totals.baseline && totals.jobs != 1))
+        return hold(Reason::corrupt);
+
+    if (!obs.pressure_normal) return hold(Reason::pressure);
+    if (!obs.disk_ok) return hold(Reason::disk);
+    std::ranges::sort(deadlines, {}, [](const Reservation* r) { return *r->enforceable_end; });
+
+    const Waiter* self = nullptr;
+    const Waiter* head = nullptr;
+    Tick start = 0;
+    for (const auto& w : waiters) {
+        if (w.id == contender) self = &w;
+        if (!w.eligible || !valid(cfg, w.request)
+            || (w.request.kind == Class::baseline && !w.baseline_grant)
+            || !mature(cfg, w) || (head && head->id < w.id)) continue;
+        const auto time = projected(cfg, totals, deadlines, w.request, obs.now);
+        if (!time) continue;
+        if (previous && previous->head == w.id && *time != obs.now
+            && (*time > previous->start || previous->start <= obs.now)) continue;
+        head = &w;
+        start = *time;
+    }
+
+    if (head && start == obs.now) {
+        if (head->id == contender) return {Decision::grant, Reason::ready, {}};
+        return hold(Reason::priority);
+    }
+    const auto drain = head ? std::optional(Drain{head->id, start}) : std::nullopt;
+    if (!self || !self->eligible) return {Decision::hold, Reason::missing, drain};
+    if (!valid(cfg, self->request)) return {Decision::hold, Reason::invalid, drain};
+    if (self->request.kind == Class::baseline && !self->baseline_grant)
+        return {Decision::hold, Reason::unauthorized, drain};
+
+    const Waiter* chosen = nullptr;
+    for (const auto& w : waiters) {
+        if (!w.eligible || !valid(cfg, w.request)
+            || (w.request.kind == Class::baseline && !w.baseline_grant)
+            || fits(cfg, totals, w.request) != Reason::ready) continue;
+        if (head && (w.id <= head->id || !w.request.covered
+                     || !w.request.limit || start - obs.now <= cfg.teardown
+                     || w.request.limit >= start - obs.now - cfg.teardown)) continue;
+        if (!chosen || std::tie(w.rank, w.id) < std::tie(chosen->rank, chosen->id)) chosen = &w;
+    }
+    if (chosen == self) return {Decision::grant, Reason::ready, drain};
+    if (drain) return {Decision::drain_armed, Reason::drain, drain};
+    const auto reason = fits(cfg, totals, self->request);
+    return hold(reason == Reason::ready ? Reason::priority : reason);
+}
+}
