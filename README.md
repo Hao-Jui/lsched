@@ -1,7 +1,8 @@
 # lsched
 
 `lsched` is a daemon-free macOS scheduler. Build with `./build.zsh` and run
-the executable from `build/lsched`. To build the plain C++ test executables,
+the executable from `build/lsched`. Build for installation with
+`./build.zsh release` (`-O2`). To build the plain C++ test executables,
 use `./build.zsh tests`. `LSCHED_BUILD_DIR` sets the output directory.
 `LSCHED_SANITIZE=address` enables ASan and UBSan. The production executable
 has no MPI dependency.
@@ -87,9 +88,10 @@ Use `lsched run … -- lsched-legacy MINUTES WORKTREE -- PROGRAM …` while
 legacy-only sessions remain active. The bridge books the reservation's
 declared memory, CPU and disk through that worktree's calendar before
 starting the payload. Use a unique lane and job-name pair per booking.
-It prints each legacy HOLD reason once. The booking minutes must cover
-the foreground workload and its teardown. For timing, the bridge owns
-the existing timing directory through the workload.
+It prints each legacy HOLD reason once. The payload must wait for its
+work to finish, and the booking minutes must cover execution and teardown.
+For timing, the bridge owns the existing timing directory through the
+workload.
 
 Waits follow lsched reservation → legacy booking → legacy timing lock
 (when applicable) → build lock → suite lock. Legacy-only lanes never take

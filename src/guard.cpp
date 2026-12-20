@@ -135,6 +135,7 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
     const auto token_path = store.root / key("live", r.id) / "token";
     const auto launcher = r.launcher;
     bool waited_for_token = false, waited_for_session = false, waited_for_roster = false;
+    unsigned incomplete_probes = 0;
     if (r.launcher.pid > 1) roster.emplace(r.launcher.pid, r.launcher);
     std::string reason = "normal";
     fault("before-scan", store.root);
@@ -251,8 +252,11 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
                     }
                 }
             }
+            // A process can be between BSD publication and session lookup.
+            // Retry that observation while the reservation stays charged.
+            incomplete_probes = complete ? 0 : incomplete_probes + 1;
             if (active.empty() && (!scan.session_live || !complete)
-                && (exclusive || !complete || !allow_closure)) {
+                && ((exclusive && complete) || incomplete_probes >= 6 || !allow_closure)) {
                 const int result = WIFEXITED(status) && (!stopped || WEXITSTATUS(status) != 0) ? WEXITSTATUS(status) : 1;
                 const auto lease = store.lock();
                 r = store.read("live", r.id);

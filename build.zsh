@@ -3,7 +3,12 @@ set -eu
 cd -- "${0:A:h}"
 out=${LSCHED_BUILD_DIR:-build}
 mkdir -p -- "$out"
-flags=(-std=c++20 -Wall -Wextra -Wpedantic -Werror -g -O1 -Isrc)
+flags=(-std=c++20 -Wall -Wextra -Wpedantic -Werror -Isrc)
+if [[ ${1:-} == release ]]; then
+    flags+=(-O2)
+else
+    flags+=(-g -O1)
+fi
 case ${LSCHED_SANITIZE:-} in
     '') ;;
     address) flags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;

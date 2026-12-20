@@ -230,6 +230,18 @@ int actor(int argc, char** argv)
         }
         return 0;
     }
+    if (mode == "background-mpi") {
+        const auto child = fork();
+        if (child < 0) return 2;
+        if (!child) {
+            close(71);
+            execv(argv[2], argv + 2);
+            _exit(127);
+        }
+        write("mpi-child", std::to_string(child));
+        until([] { return access("release-launcher", F_OK) == 0; }, "release raw MPI launcher", 8);
+        return 0;
+    }
     if (mode == "launch-mpi") {
         const char* dylib = getenv("LSCHED_FIXTURE_INTERPOSER");
         if (dylib && setenv("DYLD_INSERT_LIBRARIES", dylib, 1)) return 2;
@@ -732,40 +744,47 @@ void teardown()
 
 void raw_mpi(const std::string& launcher, const std::string& rank)
 {
-    Fixture f;
-    const auto front = f.start({"run", "-n", "2", "--mem", "0.2GiB", "--disk", "0", "--",
-                                launcher, "-np", "2", "-x", "SC_MPI_SECS", rank, "1"},
-                               {{"LSCHED_FIXTURE_CWD", "1"}, {"SC_MPI_SECS", "30"}});
-    const auto l = f.from_queue(1, "launcher");
-    for (const auto name : {"rank.0.log", "rank.1.log"}) {
-        const auto path = f.root / name;
-        until([&] { return contains(read(path), "after_allreduce=0"); }, "raw MPI collective", 8);
-        std::istringstream in(read(path));
-        std::string stamp, pid_text, fd, pgid, sid;
-        in >> stamp >> pid_text >> fd >> pgid >> sid;
-        const auto p = process(std::atoi(pid_text.substr(4).c_str()));
-        expect(p.pid, "raw MPI rank identity");
-        f.known.push_back(p);
-        std::cout << "raw MPI " << name << ' ' << fd << ' ' << pgid << ' ' << sid
-                  << " launcher-session=" << l.pid << '\n';
-        expect(fd == "fd71=-1" && signal_to(p, SIGSTOP), "raw MPI failed FD/stop probe");
+    for (const bool background : {false, true}) {
+        Fixture f;
+        Args args{"run", "-n", "2", "--mem", "0.2GiB", "--disk", "0", "--"};
+        if (background) args.insert(args.end(), {self, "background-mpi"});
+        args.insert(args.end(), {launcher, "-np", "2", "-x", "SC_MPI_SECS", rank, "1"});
+        const auto front = f.start(args, {{"LSCHED_FIXTURE_CWD", "1"}, {"SC_MPI_SECS", background ? "4" : "2"}});
+        const auto l = f.from_queue(1, "launcher");
+        if (background) {
+            until([&] { return !read(f.root / "mpi-child").empty(); }, "raw MPI child launched");
+            f.known.push_back(process(std::atoi(read(f.root / "mpi-child").c_str())));
+        }
+        for (const auto name : {"rank.0.log", "rank.1.log"}) {
+            const auto path = f.root / name;
+            until([&] { return contains(read(path), "after_allreduce=0"); }, "raw MPI collective", 8);
+            std::istringstream in(read(path));
+            std::string stamp, pid_text, fd, pgid, sid;
+            in >> stamp >> pid_text >> fd >> pgid >> sid;
+            const auto p = process(std::atoi(pid_text.substr(4).c_str()));
+            expect(p.pid, "raw MPI rank identity");
+            f.known.push_back(p);
+            std::cout << "raw MPI " << (background ? "background " : "direct ") << name << ' '
+                      << fd << ' ' << pgid << ' ' << sid << " launcher-session=" << l.pid << '\n';
+            expect(fd == "fd71=-1" && sid == "sid=" + std::to_string(l.pid), "unexpected raw MPI FD or session");
+        }
+        if (background) {
+            write(f.root / "release-launcher", "go");
+            until([&] { return contains(f.output({"history"}), "launcher reaped"); }, "raw MPI launcher reaped");
+            for (std::size_t i = 1; i < f.known.size(); ++i)
+                expect(same(f.known[i]), "raw MPI actor ended before fence probe");
+            expect(contains(f.output({"queue"}), "booked_cpu=2"), "raw MPI lost its charge with live ranks");
+        }
+        expect(f.wait(front).first == 0, "raw MPI launcher exit");
+        const auto h = f.output({"history"});
+        expect(contains(f.output({"queue"}), "ORPHAN-UNCERTAIN")
+               && contains(h, "MPI launch requires an ownership declaration")
+               && (!background || (contains(h, "waited_token=0") && contains(h, "waited_session=1"))),
+               "raw MPI did not fail closed with expected evidence:\n" + h);
+        const auto finish = h.find("FINISH");
+        std::cout << h.substr(finish, h.find("ORPHAN", finish) - finish) << '\n';
+        f.output({"reconcile", "1", "--proof", "fixture observed both ranks and launcher finish"});
     }
-    // Observe at least one roster sample before removing the launcher.
-    std::this_thread::sleep_for(500ms);
-    expect(signal_to(l, SIGKILL), "remove raw launcher");
-    until([&] { return contains(f.output({"history"}), "launcher reaped"); }, "raw MPI launcher reaped");
-    std::this_thread::sleep_for(500ms);
-    for (const auto p : f.known) expect(same(p), "raw MPI rank did not survive its launcher");
-    expect(contains(f.output({"queue"}), "booked_cpu=2"), "raw MPI lost its charge with live ranks");
-    for (const auto p : f.known) expect(signal_to(p, SIGKILL), "clean up raw probe rank");
-    expect(f.wait(front).first != 0, "raw killed launcher status");
-    const auto h = f.output({"history"});
-    expect(contains(f.output({"queue"}), "ORPHAN-UNCERTAIN")
-           && contains(h, "MPI launch requires an ownership declaration")
-           && (contains(h, "waited_roster=1") || contains(h, "waited_session=1")),
-           "raw MPI did not fail closed with session or roster evidence:\n" + h);
-    std::cout << h.substr(h.find("FINISH"), h.find("ORPHAN") - h.find("FINISH")) << '\n';
-    f.output({"reconcile", "1", "--proof", "fixture observed both rank identities and launcher exit"});
 }
 
 void mpi_matrix(const std::string& launcher, const std::string& rank, const std::string& interposer)
@@ -894,6 +913,7 @@ int main(int argc, char** argv)
                      || std::string_view(argv[1]) == "lock-fd" || std::string_view(argv[1]) == "launch-mpi"
                      || std::string_view(argv[1]) == "ordered" || std::string_view(argv[1]) == "legacy"
                      || std::string_view(argv[1]) == "fd-report"
+                     || std::string_view(argv[1]) == "background-mpi"
                      || std::string_view(argv[1]) == "peer-loop")) return actor(argc, argv);
     try {
         expect(argc == 2 || (argc == 6 && std::string_view(argv[2]) == "--mpi"),
