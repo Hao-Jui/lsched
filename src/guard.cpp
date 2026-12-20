@@ -1,0 +1,449 @@
+#include "guard.hpp"
+#include "accounting.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <sstream>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+namespace lsched {
+namespace {
+constexpr auto footprint_cap = 10 * gib;
+volatile std::sig_atomic_t stop_signal = 0;
+constexpr std::string_view marker_key = "LSCHED_RESERVATION";
+
+bool leaf(std::string_view program)
+{
+    return program == "/bin/sleep" || program == "/usr/bin/true" || program == "/usr/bin/false";
+}
+
+void on_signal(int sig) { stop_signal = sig; }
+
+struct Pipe {
+    Fd read, write;
+    Pipe()
+    {
+        int fd[2];
+        if (pipe(fd)) throw std::runtime_error("pipe failed");
+        read = Fd(fd[0]);
+        write = Fd(fd[1]);
+        for (const int value : fd)
+            if (fcntl(value, F_SETFD, FD_CLOEXEC) < 0) throw std::runtime_error("pipe CLOEXEC failed");
+    }
+};
+
+bool receive(Fd& fd, char expected)
+{
+    char data = 0;
+    ssize_t n = -1;
+    do { n = ::read(fd.value, &data, 1); } while (n < 0 && errno == EINTR && !interrupted());
+    fd.close();
+    return n == 1 && data == expected;
+}
+bool send(Fd& fd, char value)
+{
+    const bool result = write(fd.value, &value, 1) == 1;
+    fd.close();
+    return result;
+}
+
+struct Marker {
+    fs::path root;
+    Id id = 0;
+    std::string nonce;
+    dev_t device = 0;
+    ino_t inode = 0;
+};
+Marker marker()
+{
+    const char* raw = getenv(marker_key.data());
+    if (!raw) throw std::runtime_error("reservation marker missing");
+    Marker m;
+    std::string root, extra;
+    std::istringstream in(raw);
+    if (!(in >> std::quoted(root) >> m.id >> m.nonce >> m.device >> m.inode)
+        || (in >> extra) || !m.id || !safe_label(m.nonce) || !fs::path(root).is_absolute())
+        throw std::runtime_error("invalid reservation marker");
+    m.root = root;
+    return m;
+}
+
+std::string marker(const Store& store, const Record& r, const struct stat& inode)
+{
+    std::ostringstream out;
+    out << std::quoted(store.root.string()) << ' ' << r.id << ' ' << r.nonce << ' '
+        << inode.st_dev << ' ' << inode.st_ino;
+    return out.str();
+}
+
+std::string sample_text(const Kernel& k)
+{
+    std::ostringstream out;
+    out << "pressure=" << k.pressure << " swapouts=" << k.swapouts << " load1=" << k.load;
+    return out.str();
+}
+
+std::string peers(Store& store, Id self)
+{
+    bool good = true;
+    auto records = live(store, good);
+    return totals_text(store.config, records, self) + (good ? "" : " corrupt-peer-state");
+}
+
+void uncertain(Store& store, Record& r, bool known, std::string reason)
+{
+    const auto lease = store.lock();
+    r = store.read("live", r.id);
+    if (r.state == State::released) return;
+    r.state = known ? State::accounted : State::uncertain;
+    r.gate = Gate::closed;
+    r.note = std::move(reason);
+    advance(store, r, "ORPHAN", r.note);
+}
+
+bool finish(Store& store, Record& r, Fd& shared, std::string_view proof)
+{
+    for (int i = 0; i < 12; ++i) {
+        {
+            const auto lease = store.lock();
+            r = store.read("live", r.id);
+            if (r.gate != Gate::closed) return false;
+            shared.close();
+            auto ex = token(store.root / key("live", r.id) / "token", LOCK_EX);
+            if (retire(store, r, ex, proof)) return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+
+void close_gate(Store& store, Record& r, std::string_view type, std::string_view note)
+{
+    const auto lease = store.lock();
+    r = store.read("live", r.id);
+    r.gate = Gate::closed;
+    r.note = note;
+    advance(store, r, type, r.note);
+}
+
+int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t child, Kernel initial, bool direct_leaf)
+{
+    int status = 0;
+    bool reaped = false, complete = true, stopped = false, abnormal = false;
+    Tick stop_at = 0, over_cpu_at = 0, prior_tick = now();
+    std::uint64_t peak = 0;
+    bool footprint_reported = false, cpu_reported = false;
+    std::map<pid_t, std::pair<Identity, std::uint64_t>> last;
+    std::map<pid_t, Identity> roster;
+    if (r.launcher.pid > 1) roster.emplace(r.launcher.pid, r.launcher);
+    std::string reason = "normal";
+    for (;;) {
+        if (!reaped) {
+            const auto result = waitpid(child, &status, WNOHANG);
+            if (result == child) {
+                reaped = true;
+                // Close authorization before examining the final roster. Any
+                // preexisting SH attachment can still block the EX probe.
+                close_gate(store, r, "DRAIN", "launcher reaped");
+                abnormal = WIFSIGNALED(status) || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+            } else if (result < 0 && errno != EINTR) {
+                uncertain(store, r, true, "launcher reap unavailable");
+                return 1;
+            }
+        }
+        const auto identities = discover(reaped || presence(r.launcher) != Presence::alive ? 0 : child, inode, complete);
+        for (const auto& p : identities) roster[p.pid] = p;
+        std::vector<Identity> changes, active;
+        std::uint64_t footprint = 0, cpu = 0;
+        for (const auto& [pid, p] : roster) {
+            changes.push_back(p);
+            const auto live = presence(p);
+            if (live == Presence::unknown) complete = false;
+            if (live != Presence::alive) continue;
+            active.push_back(p);
+            if (const auto metrics = usage(p)) {
+                footprint += metrics->footprint;
+                auto& old = last[pid];
+                if (old.first == p && metrics->cpu_ns >= old.second) cpu += metrics->cpu_ns - old.second;
+                old = {p, metrics->cpu_ns};
+            }
+        }
+        if (changes != r.roster) {
+            const auto lease = store.lock();
+            r = store.read("live", r.id);
+            r.roster = std::move(changes);
+            advance(store, r);
+        }
+        peak = std::max(peak, footprint);
+        const auto k = kernel();
+        const auto t = now();
+        const bool many_cpu = t > prior_tick && static_cast<long double>(cpu) / (t - prior_tick) > r.request.cpu + 1;
+        over_cpu_at = many_cpu ? (over_cpu_at ? over_cpu_at : t) : 0;
+        prior_tick = t;
+        const bool memory_violation = !footprint_reported && peak > r.request.bytes + r.request.bytes / 4;
+        const bool cpu_violation = !cpu_reported && over_cpu_at && t - over_cpu_at >= 30 * second;
+        if (memory_violation || cpu_violation) {
+            const auto lease = store.lock();
+            r = store.read("live", r.id);
+            advance(store, r, "VIOLATION", memory_violation ? "footprint above declaration by 25%" : "cpu above declaration for 30s");
+            footprint_reported |= memory_violation;
+            cpu_reported |= cpu_violation;
+        }
+
+        if (!stopped) {
+            if (interrupted()) reason = "signal";
+            else if (footprint > footprint_cap) reason = "footprint-cap";
+            else if (k.swapouts != initial.swapouts) reason = "swapouts";
+            else if (k.pressure != 1) reason = "pressure";
+            else if (r.deadline && t >= r.deadline) reason = "limit";
+            else if (abnormal && !active.empty()) reason = "launcher-failed";
+            if (reason != "normal") {
+                stopped = true;
+                stop_at = t;
+                close_gate(store, r, "STOP", reason + " " + sample_text(k));
+            }
+        }
+        if (stopped) {
+            // Only signal ownership linked by a live ancestry or the designated
+            // token FD. A saved PGID cannot authorize delivery.
+            for (const auto& p : active) deliver(p, t - stop_at >= 5 * second ? SIGKILL : SIGTERM);
+            if (t - stop_at >= store.config.teardown && (!reaped || !active.empty())) {
+                uncertain(store, r, !active.empty(), "teardown grace exhausted");
+                return 1;
+            }
+        }
+        if (reaped && active.empty()) {
+            std::string proof;
+            {
+                const auto lease = store.lock();
+                r = store.read("live", r.id);
+                proof = reason + " status=" + std::to_string(status) + " peak_bytes=" + std::to_string(peak)
+                    + " " + sample_text(k) + " " + peers(store, r.id);
+                advance(store, r, "FINISH", proof);
+            }
+            if (r.request.covered && complete && (!abnormal || direct_leaf)) {
+                if (finish(store, r, shared, "certified local closure; " + proof))
+                    return !stopped && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+            }
+            uncertain(store, r, false, "incomplete launch or termination proof; " + proof);
+            return !stopped && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(330));
+    }
+}
+
+int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, char* const argv[])
+{
+    gate.write.close();
+    ready.read.close();
+    r.guard = identity(getpid());
+    if (!r.guard.pid) return 1;
+    {
+        const auto lease = store.lock();
+        auto current = store.read("live", r.id);
+        if (current.gate != Gate::sealed || current.state != State::prelaunch) return 1;
+        current.guard = r.guard;
+        advance(store, current, "GUARD", "startup token verified");
+    }
+    fault("guard-ready", store.root);
+    if (!send(ready.write, 'R') || !receive(gate.read, 'G')) return 1;
+    fault("guard-go", store.root);
+    const auto initial = kernel();
+    if (initial.pressure != 1 || initial.swapouts == std::numeric_limits<std::uint64_t>::max()) {
+        uncertain(store, r, false, "kernel preflight failed after authorization");
+        return 1;
+    }
+    struct stat inode{};
+    if (fstat(shared.value, &inode)) return 1;
+    const auto environment = marker(store, r, inode);
+    Pipe exec_gate;
+    fault("before-fork", store.root);
+    const auto child = fork();
+    if (child < 0) return 1;
+    if (!child) {
+        exec_gate.write.close();
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        if (setpgid(0, 0) || !receive(exec_gate.read, 'X')) _exit(125);
+        fault("before-exec", store.root);
+        if (!install_token(shared, inode) || setenv(marker_key.data(), environment.c_str(), 1)) _exit(125);
+        execvp(argv[0], argv);
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+    exec_gate.read.close();
+    setpgid(child, child);
+    fault("forked", store.root);
+    const auto launcher = identity(child);
+    bool allowed = false;
+    {
+        const auto lease = store.lock();
+        r = store.read("live", r.id);
+        allowed = launcher.pid && r.state == State::prelaunch && r.gate == Gate::authorized
+            && (!r.deadline || r.deadline > now()) && !interrupted();
+        if (allowed) {
+            r.state = State::running;
+            r.launcher = launcher;
+            r.note = "launcher acknowledged behind exec gate";
+            advance(store, r, "START", sample_text(initial) + " " + peers(store, r.id));
+        }
+    }
+    fault("running", store.root);
+    if (!allowed || !send(exec_gate.write, 'X')) {
+        exec_gate.write.close();
+        waitpid(child, nullptr, 0);
+        uncertain(store, r, false, "exec handoff failed");
+        return 1;
+    }
+    return watch(store, r, std::move(shared), inode, child, initial, leaf(argv[0]));
+}
+}
+
+bool interrupted() { return stop_signal != 0; }
+void install_handlers()
+{
+    struct sigaction action{};
+    action.sa_handler = on_signal;
+    sigemptyset(&action.sa_mask);
+    for (int sig : {SIGINT, SIGTERM, SIGHUP}) sigaction(sig, &action, nullptr);
+    signal(SIGPIPE, SIG_IGN);
+}
+
+bool certified(const Store& store, char* const argv[])
+{
+    // These system leaf commands have no alternate payload or launcher mode.
+    if (leaf(argv[0])) return true;
+    try {
+        std::istringstream lines(read_file(store.root / "ownership.txt"));
+        for (std::string line; std::getline(lines, line);) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream fields(line);
+            std::string argument;
+            std::size_t i = 0;
+            for (; argv[i]; ++i) {
+                if (!(fields >> std::quoted(argument)) || argument != argv[i]) break;
+            }
+            if (!argv[i] && !(fields >> argument) && fs::path(argv[0]).is_absolute()) return true;
+        }
+    } catch (const std::system_error& e) {
+        if (e.code().value() != ENOENT) throw;
+    }
+    return false;
+}
+
+int launch(Store& store, Record r, Fd shared, char* const argv[])
+{
+    Pipe gate, ready;
+    const auto guard = fork();
+    if (guard < 0) return 1;
+    if (!guard) {
+        try { _exit(supervise(store, r, std::move(shared), gate, ready, argv)); }
+        catch (const std::exception& e) {
+            dprintf(STDERR_FILENO, "lsched guard: %s\n", e.what());
+            _exit(1);
+        }
+    }
+    gate.read.close();
+    ready.write.close();
+    const bool ack = receive(ready.read, 'R');
+    const auto verified = identity(guard);
+    bool authorized = false;
+    try {
+        if (ack && verified.pid && !interrupted()) {
+            const auto lease = store.lock();
+            r = store.read("live", r.id);
+            if (r.guard == verified && r.state == State::prelaunch && r.gate == Gate::sealed) {
+                r.gate = Gate::authorized;
+                r.note = "start authorized";
+                advance(store, r, "AUTHORIZE", r.note);
+                authorized = true;
+            }
+        }
+        fault("authorized", store.root);
+        shared.close();
+        if (authorized) send(gate.write, 'G');
+    } catch (const std::exception& e) {
+        std::cerr << "lsched: " << e.what() << '\n';
+    }
+    gate.write.close();
+    int result = 0;
+    for (;;) {
+        const auto waited = waitpid(guard, &result, WNOHANG);
+        if (waited == guard) break;
+        if (waited < 0 && errno != EINTR) return 1;
+        if (interrupted()) deliver(verified, stop_signal);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return WIFEXITED(result) ? WEXITSTATUS(result) : 128 + WTERMSIG(result);
+}
+
+int attach(char* const argv[], const Request* nested)
+{
+    const auto m = marker();
+    const auto dir = m.root / key("live", m.id);
+    const auto path = dir / "token";
+    fault("attach-before-open", m.root);
+    Fd fd(open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    if (!fd) throw std::runtime_error("reservation token unavailable");
+    fault("attach-before-lock", m.root);
+    struct stat wanted{}, actual{};
+    wanted.st_dev = m.device;
+    wanted.st_ino = m.inode;
+    if (flock(fd.value, LOCK_SH | LOCK_NB) || !token_inode(fd.value, wanted)
+        || lstat(path.c_str(), &actual) || actual.st_dev != wanted.st_dev || actual.st_ino != wanted.st_ino)
+        throw std::runtime_error("reservation retired or token mismatch");
+    const auto r = parse_record(read_file(dir / "record"));
+    if (r.id != m.id || r.nonce != m.nonce || r.boot != boot_id() || r.state != State::running
+        || r.gate != Gate::authorized || presence(r.guard) != Presence::alive || (r.deadline && now() >= r.deadline))
+        throw std::runtime_error("reservation is outside its authorized launch phase");
+    if (nested && ((nested->kind != Class::job && nested->kind != r.request.kind) || nested->cpu > r.request.cpu
+                   || nested->bytes > r.request.bytes
+                   || (nested->limit && (!r.deadline || nested->limit < r.deadline - now()))))
+        throw std::runtime_error("nested request requires a separate reservation");
+    fault("attach-before-exec", m.root);
+    if (!install_token(fd, wanted)) throw std::runtime_error("cannot inherit reservation token");
+    if (nested) std::cerr << "lsched: nested under " << r.id << '\n';
+    execvp(argv[0], argv);
+    return errno == ENOENT ? 127 : 126;
+}
+
+bool cancel(Store& store, Id id)
+{
+    Record r;
+    {
+        const auto lease = store.lock();
+        r = store.read("live", id);
+        if (r.uid != geteuid() || r.boot != store.boot || r.state != State::running) return false;
+    }
+    return deliver(r.guard, SIGTERM);
+}
+bool reconcile(Store& store, Id id, std::string_view proof)
+{
+    auto check = [&] {
+        const auto lease = store.lock();
+        return store.read("live", id);
+    };
+    auto r = check();
+    if (r.boot == store.boot && (presence(r.guard) != Presence::gone
+        || presence(r.front) != Presence::gone || presence(r.launcher) != Presence::gone
+        || std::ranges::any_of(r.roster, [](Identity p) { return presence(p) != Presence::gone; }))) return false;
+    const auto lease = store.lock();
+    const auto current = store.read("live", id);
+    if (current.revision != r.revision || current.nonce != r.nonce) return false;
+    auto exclusive = token(store.root / key("live", id) / "token", LOCK_EX);
+    return retire(store, r, exclusive, "operator attestation uid=" + std::to_string(geteuid()) + " " + std::string(proof));
+}
+}
