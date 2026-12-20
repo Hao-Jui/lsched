@@ -23,6 +23,16 @@ std::optional<proc_bsdinfo> info(pid_t pid)
     if (pid < 2 || proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &b, sizeof b) != sizeof b) return {};
     return b;
 }
+bool possibly_live(pid_t pid)
+{
+    if (kill(pid, 0) && errno == ESRCH) return false;
+    // getsid rejects zombies. Protected zombies can also lack libproc data.
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    kinfo_proc value{};
+    std::size_t size = sizeof value;
+    return sysctl(mib, 4, &value, &size, nullptr, 0)
+        || (size != 0 && (size != sizeof value || value.kp_proc.p_stat != SZOMB));
+}
 Identity identity(const proc_bsdinfo& b)
 {
     return {static_cast<pid_t>(b.pbi_pid), b.pbi_start_tvsec, b.pbi_start_tvusec};
@@ -57,7 +67,7 @@ Presence presence(Identity p)
 {
     if (p.pid < 2) return Presence::gone;
     const auto b = info(p.pid);
-    if (!b) return kill(p.pid, 0) && errno == ESRCH ? Presence::gone : Presence::unknown;
+    if (!b) return possibly_live(p.pid) ? Presence::unknown : Presence::gone;
     if (identity(*b) != p || b->pbi_status == SZOMB) return Presence::gone;
     return b->pbi_uid == geteuid() ? Presence::alive : Presence::unknown;
 }
@@ -124,27 +134,56 @@ Kernel kernel()
     return {status == KERN_SUCCESS ? stats.swapouts : ~0ULL, level, load};
 }
 
-std::vector<Identity> discover(Identity launcher, const struct stat& inode, bool& complete)
+bool mpi_launcher(std::string_view program)
 {
+    const auto slash = program.rfind('/');
+    if (slash != std::string_view::npos) program.remove_prefix(slash + 1);
+    return program == "mpirun" || program == "mpiexec" || program == "orterun"
+        || program == "prterun" || program == "prted" || program == "orted";
+}
+
+Scan discover(Identity launcher, const struct stat& inode, const std::map<pid_t, Identity>& roster)
+{
+    Scan scan;
     std::vector<pid_t> all(2048);
     int count = proc_listallpids(all.data(), static_cast<int>(all.size() * sizeof(pid_t)));
     while (count >= static_cast<int>(all.size()) && all.size() < 65'536) {
         all.resize(all.size() * 2);
         count = proc_listallpids(all.data(), static_cast<int>(all.size() * sizeof(pid_t)));
     }
-    if (count <= 0 || count >= static_cast<int>(all.size())) complete = false;
+    if (count <= 0 || count >= static_cast<int>(all.size())) scan.complete = false;
 #ifdef LSCHED_TESTING
-    if (std::getenv("LSCHED_TEST_HIDE_PROCESSES")) complete = false;
+    if (std::getenv("LSCHED_TEST_HIDE_PROCESSES")) scan.complete = false;
 #endif
     std::vector<proc_bsdinfo> candidates;
-    for (int i = 0; i < std::min(count, static_cast<int>(all.size())); ++i) {
-        if (all[i] == getpid()) continue;
-        const auto b = info(all[i]);
-        if (b && b->pbi_uid == geteuid() && b->pbi_status != SZOMB) candidates.push_back(*b);
-    }
     std::map<pid_t, Identity> tree;
-    for (const auto& b : candidates) {
-        if (identity(b) == launcher) tree.emplace(launcher.pid, launcher);
+    const bool launcher_alive = presence(launcher) == Presence::alive;
+    for (int i = 0; i < std::min(count, static_cast<int>(all.size())); ++i) {
+        const auto pid = all[i];
+        if (pid < 2 || pid == getpid()) continue;
+        const auto b = info(pid);
+        if (b && b->pbi_status == SZOMB) continue;
+        const auto sid = getsid(pid);
+        if (sid < 0 && possibly_live(pid)) scan.complete = false;
+        const auto saved = roster.find(pid);
+        if (!b) {
+            // Darwin can hide BSD metadata for system services while still
+            // exposing their session. Unidentified job actors fence closure.
+            if ((sid == launcher.pid || saved != roster.end())
+                && possibly_live(pid)) scan.complete = false;
+            continue;
+        }
+        const bool in_session = sid == launcher.pid || b->pbi_pgid == static_cast<unsigned>(launcher.pid);
+        scan.session_live |= in_session;
+        const auto p = identity(*b);
+        if (b->pbi_uid != geteuid()) {
+            if (in_session) scan.complete = false;
+            continue;
+        }
+        candidates.push_back(*b);
+        if (p == launcher || (in_session && launcher_alive)
+            || (saved != roster.end() && saved->second == p)
+            || matching_fd(pid, inode)) tree.emplace(pid, p);
     }
     std::size_t before = 0;
     while (before != tree.size()) {
@@ -157,13 +196,16 @@ std::vector<Identity> discover(Identity launcher, const struct stat& inode, bool
                 tree.emplace(p.pid, p);
         }
     }
-    std::vector<Identity> owned;
     for (const auto& b : candidates) {
-        if (!tree.contains(b.pbi_pid) && !matching_fd(b.pbi_pid, inode)) continue;
         const auto p = identity(b);
-        if (presence(p) == Presence::alive) owned.push_back(p);
+        if (!tree.contains(p.pid)) continue;
+        const auto live = presence(p);
+        if (live == Presence::unknown) scan.complete = false;
+        if (live != Presence::alive) continue;
+        scan.owned.push_back(p);
+        scan.mpi |= mpi_launcher(b.pbi_comm) || mpi_launcher(b.pbi_name);
     }
-    return owned;
+    return scan;
 }
 
 bool token_inode(int fd, const struct stat& inode)

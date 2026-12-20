@@ -36,19 +36,30 @@ that reservation. Launcher owners can opt into local MPI rank attachment
 by exporting `LSCHED_RESERVATION` through the existing launcher and
 prefixing each original rank argv with absolute-path `lsched attach --`.
 
-Automatic clean release requires a verified local launch contract. The
-built-in leaf contracts apply to absolute `/bin/sleep`, `/usr/bin/true`
-and `/usr/bin/false`. For another command, the deployment operator may
-place its exact absolute argv on one line of `ownership.txt`, using
-C++ quoted-string syntax for arguments with whitespace. Only certify a
-local invocation whose executable, inputs, launch helpers, ranks, nested
-commands and descendants satisfy the token and startup contract through
-exit. Keep the certified invocation and its inputs under deployment
-control. Local MPI support needs separate launcher review at cutover.
-The leaf contracts also establish closure after a forced stop. Stage 1
-uses those enforceable release limits for drain and backfill projections.
-A local certification can allow normal release while an interrupted
-launch still needs reconciliation.
+By default an ordinary exit or a guard-driven stop can retire a job once
+the supervisor has reaped the launcher and the dedicated job session is
+empty. The supervisor closes the attachment gate, acquires the original
+token inode exclusively, and checks process visibility and the absence of
+live session/group members and sampled descendants while holding that
+lock. After launcher exit the live supervisor re-probes until remaining
+owners and actors drain.
+
+A descendant can outlive the job if it both closes the inherited token
+and leaves the job's group and session between roster samples. Deliberate
+daemonisation can do this. Open MPI strips inherited descriptors from
+ranks, so a reviewed MPI launch must use `attach`. Recognized MPI
+launchers require an ownership declaration. Use `--strict-closure`, or
+put `strict` on its own line in `ownership.txt`, to require a declaration
+for every command.
+
+The built-in leaf declarations cover absolute `/bin/sleep`,
+`/usr/bin/true`, and `/usr/bin/false`. Other declarations list exact
+absolute argv in `ownership.txt`, with C++ quoted-string syntax for
+arguments with whitespace. Declare only invocations whose executable,
+inputs, launch helpers, ranks and descendants honor the local token and
+startup contract through exit. Stage 1 uses the leaf contracts' enforceable
+release limits for drain and backfill projections. An interrupted launch
+under a local declaration may still need reconciliation.
 
 A lost supervisor or incomplete closure leaves the reservation charged.
 `queue` displays the known evidence. After establishing positive

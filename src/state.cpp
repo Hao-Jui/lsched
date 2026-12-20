@@ -298,7 +298,7 @@ Record parse_record(const std::string& data)
     end(in);
     if (version != 1 || !r.id || state < 0 || state > static_cast<int>(State::released)
         || gate < 0 || gate > static_cast<int>(Gate::closed) || kind < 0 || kind > 2
-        || coverage < 0 || coverage > static_cast<int>(Coverage::leaf)
+        || coverage < 0 || coverage > static_cast<int>(Coverage::strict)
         || r.uid != geteuid() || r.nonce.size() != 32 || !safe_label(r.nonce)
         || !safe_label(r.boot) || !safe_label(r.lane) || !safe_label(r.label)
         || r.created <= 0 || r.heartbeat <= 0 || r.ticket < 0 || r.deadline < 0

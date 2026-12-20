@@ -2,6 +2,7 @@
 
 #include "queue.hpp"
 
+#include <map>
 #include <optional>
 #include <sys/stat.h>
 
@@ -23,7 +24,12 @@ HealthMap observe(Store&);
 bool deliver(Identity, int signal);
 std::optional<Usage> usage(Identity);
 Kernel kernel();
-std::vector<Identity> discover(Identity launcher, const struct stat& token, bool& complete);
+struct Scan {
+    std::vector<Identity> owned;
+    bool complete = true, session_live = false, mpi = false;
+};
+bool mpi_launcher(std::string_view program);
+Scan discover(Identity launcher, const struct stat& token, const std::map<pid_t, Identity>& roster);
 bool install_token(Fd&, const struct stat&);
 bool token_inode(int, const struct stat&);
 }

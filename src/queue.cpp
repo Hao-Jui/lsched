@@ -188,7 +188,7 @@ void recover(Store& store, const HealthMap& health, std::vector<Record>& records
             if (!retire(store, r, ex, r.note)) throw std::runtime_error("terminal token contention");
             continue;
         }
-        if (ex && r.boot != store.boot && r.coverage != Coverage::unknown) {
+        if (ex && r.boot != store.boot && (r.coverage == Coverage::local || r.coverage == Coverage::leaf)) {
             retire(store, r, ex, "verified different boot for a certified local command");
             continue;
         }
@@ -296,7 +296,7 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out)
         line(r, name(r.state));
         out << " guard=" << r.guard.pid << " launcher=" << r.launcher.pid
             << " roster=" << r.roster.size() << " coverage="
-            << (r.coverage == Coverage::leaf ? "leaf" : r.coverage == Coverage::local ? "local" : "unknown")
+            << (r.coverage == Coverage::leaf ? "leaf" : r.coverage == Coverage::local ? "local" : r.coverage == Coverage::strict ? "strict" : "unknown")
             << " elapsed_s=" << (r.boot == store.boot ? (now() - r.created) / second : 0)
             << " reason=" << r.note << '\n';
     }

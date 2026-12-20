@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/file.h>
+#include <sys/proc.h>
 #include <sys/proc_info.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -71,7 +72,8 @@ template<class Ready> void until(Ready ready, std::string_view message, int seco
 Proc process(pid_t pid)
 {
     proc_bsdinfo b{};
-    if (pid < 2 || proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &b, sizeof b) != sizeof b || b.pbi_uid != geteuid())
+    if (pid < 2 || proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &b, sizeof b) != sizeof b || b.pbi_uid != geteuid()
+        || b.pbi_status == SZOMB)
         return {0, 0, 0};
     return {pid, b.pbi_start_tvsec, b.pbi_start_tvusec};
 }
@@ -257,6 +259,14 @@ int actor(int argc, char** argv)
         out << "legacy fixture row\n";
         return out ? 0 : 1;
     }
+    if (mode == "fd-report") {
+        std::ostringstream out;
+        out << "pid=" << getpid() << " pgid=" << getpgrp() << " sid=" << getsid(0)
+            << " fd71=" << fcntl(71, F_GETFD) << '\n';
+        write(argv[2], out.str());
+        std::this_thread::sleep_for(1s);
+        return 0;
+    }
     if (mode == "emit") { write(argv[2], "entered"); return 0; }
     if (mode == "lock-fd") {
         const auto path = fs::path(getenv("LSCHED_ROOT")) / "lock";
@@ -281,17 +291,25 @@ int actor(int argc, char** argv)
     const auto child = fork();
     if (child < 0) return 3;
     if (!child) {
-        if (setsid() < 0) _exit(3);
-        const auto detached = fork();
-        if (detached) _exit(detached < 0 ? 3 : 0);
-        if (kind == "drop") close(71);
+        if (kind != "group-keep" && kind != "group-drop") {
+            if (setsid() < 0) _exit(3);
+            const auto detached = fork();
+            if (detached) _exit(detached < 0 ? 3 : 0);
+        }
+        if (kind == "group-drop" || kind == "drop") close(71);
         if (kind == "ignore") signal(SIGTERM, SIG_IGN);
         write(argv[2], std::to_string(getpid()));
         std::this_thread::sleep_for(kind == "ignore" ? 10s : 1900ms);
         _exit(0);
     }
     int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (kind != "group-keep" && kind != "group-drop")
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (kind != "ignore") {
+        const auto go = std::string(argv[2]) + ".go";
+        for (int i = 0; i < 400 && access(go.c_str(), F_OK) != 0; ++i)
+            std::this_thread::sleep_for(10ms);
+    }
     return status;
 }
 
@@ -317,7 +335,8 @@ void caps()
         expect(rc == 0 && contains(text, "ADMIT"), "race admission " + text);
     }
     const auto history = f.output({"history"});
-    expect(occurrences(history, "\tADMIT\t") == 51 && occurrences(history, "\tEND\t") == 50, "lost admission or release");
+    if (occurrences(history, "\tADMIT\t") != 51 || occurrences(history, "\tEND\t") != 50)
+        throw std::runtime_error("lost admission or release\n" + f.output({"queue"}));
     for (std::istringstream lines(history); lines;) {
         std::string line;
         std::getline(lines, line);
@@ -388,29 +407,51 @@ void drain_lost()
 
 void helpers()
 {
-    for (const std::string mode : {"keep", "drop"}) {
+    {
         Fixture f;
+        const auto result = f.cmd({"run", "--", "/bin/zsh", "-c", "echo hi; /bin/sleep 1"});
+        expect(result.first == 0 && contains(result.second, "hi")
+               && contains(f.output({"queue"}), "booked_cpu=0"), "ordinary shell did not retire");
+        std::cout << "closure shell children: END\n";
+    }
+    for (const std::string mode : {"group-keep", "group-drop", "keep", "drop", "flag", "policy"}) {
+        Fixture f;
+        const bool residual = mode == "drop" || mode == "flag" || mode == "policy";
         const auto actor_file = (f.root / "helper").string();
-        const Args payload{self, "helper", actor_file, mode};
-        if (mode == "keep") f.certify(payload);
-        const auto job = f.start({"run", "--disk", "0", "--", self, "helper", actor_file, mode});
-        until([&] { return !read(actor_file).empty(); }, "detached helper");
+        Args args{"run", "--disk", "0"};
+        if (mode == "policy") write(f.root / "ownership.txt", "strict\n");
+        if (mode == "flag") args.push_back("--strict-closure");
+        args.insert(args.end(), {"--", self, "helper", actor_file, residual ? "drop" : mode});
+        const auto job = f.start(args, {{"LSCHED_TEST_POINT", "before-scan"}});
+        f.hit("before-scan");
+        const auto launcher = f.from_queue(1, "launcher");
+        write(actor_file + ".go", "go");
+        until([&] { return !read(actor_file).empty() && !same(launcher); }, "helper after launcher exit");
         const auto helper = process(std::atoi(read(actor_file).c_str()));
         expect(helper.pid, "helper identity");
         f.known.push_back(helper);
-        if (mode == "drop") {
-            expect(f.wait(job).first == 0, "uncovered direct launcher");
-            expect(same(helper) && contains(f.output({"queue"}), "ORPHAN-UNCERTAIN"), "uncovered helper lost its charge");
+        f.resume("before-scan");
+        if (!residual) {
+            until([&] { return contains(f.output({"history"}), "launcher reaped"); }, "launcher reaped before helper");
+            expect(same(helper) && contains(f.output({"queue"}), "booked_cpu=1"), "live helper lost its charge");
+        }
+        expect(f.wait(job).first == 0, "helper launcher failed");
+        const auto q = f.output({"queue"});
+        const auto history = f.output({"history"});
+        if (mode == "flag" || mode == "policy") {
+            expect(same(helper) && contains(q, "ORPHAN-UNCERTAIN"), "strict closure lost its charge");
             expect(f.cmd({"reconcile", "1", "--proof", ""}).first != 0, "missing required attestation");
         } else {
-            expect(contains(f.output({"queue"}), "booked_cpu=1"), "detached holder lost its charge");
-            expect(f.wait(job).first == 0, "covered helper drain");
-            expect(contains(f.output({"queue"}), "booked_cpu=0"), "covered helper closure did not release");
+            expect(contains(q, "booked_cpu=0") && same(helper) == residual, "unexpected closure " + mode);
+            expect(contains(history, mode == "group-drop" || residual ? "waited_token=0" : "waited_token=1"), "token proof " + mode);
+            expect(contains(history, mode.starts_with("group-") ? "waited_session=1" : "waited_session=0"), "session proof " + mode);
         }
+        std::cout << "I3/I4 closure " << mode << (residual && mode == "drop" ? " RESIDUAL: END while helper alive" :
+                      residual ? ": charged after return" : ": END after helper exit") << '\n';
         until([&] { return !same(helper); }, "helper exit");
-        if (mode == "drop") f.output({"reconcile", "1", "--proof", "fixture observed detached helper exit"});
+        if (mode == "flag" || mode == "policy")
+            f.output({"reconcile", "1", "--proof", "fixture observed detached helper exit"});
     }
-    std::cout << "I3/I4 detached helper with and without token and explicit reconciliation\n";
 }
 
 void attachment()
@@ -615,7 +656,6 @@ void lifecycle()
     expect(f.cmd({"cancel", "1"}, {{"LSCHED_TEST_BAD_VERSION", "1"}}).first != 0 && same(guard),
            "stale audit token signalled a supervisor");
     expect(f.cmd({"run", "--", self, "lock-fd"}).first == 0, "transaction FD leaked across exec");
-    f.output({"reconcile", "2", "--proof", "fixture leaf exited"});
     auto blocked = f.start(sleep_job(".1", "disk"), {{"LSCHED_FIXTURE_DISK", "HOLD"}, {"LSCHED_TEST_POINT", "waiting"}});
     const auto waiter = f.hit("waiting");
     expect(contains(read(f.children[blocked].log), "fixture"), "disk HOLD absent");
@@ -640,7 +680,7 @@ void migration()
     write(enabled, "legacy accepting");
     const auto old = f.cmd({"run", "--", self, "legacy", f.root.string()});
     expect(old.first == 0 && contains(read(calendar), "legacy fixture row"), "legacy fixture before cutover");
-    f.output({"reconcile", "1", "--proof", "fixture legacy writer exited"});
+    expect(contains(f.output({"queue"}), "booked_cpu=0"), "fixture legacy writer stayed charged");
     const int fd = open(calendar.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
     expect(fd >= 0, "open concurrent legacy append");
     write(f.root / "rewrite", "rewritten legacy row\n");
@@ -650,7 +690,7 @@ void migration()
     fs::remove(enabled);
     const auto blocked = f.cmd({"run", "--", self, "legacy", f.root.string()});
     expect(blocked.first == 75 && !contains(read(calendar), "legacy fixture row"), "old fixture writer still active");
-    f.output({"reconcile", "2", "--proof", "old fixture writer rejected and exited"});
+    expect(contains(f.output({"queue"}), "booked_cpu=0"), "failed command stayed charged");
     expect(f.cmd(sleep_job(".01", "post-cutover")).first == 0, "single authoritative writer");
     std::cout << "I7 temporary coordinated cutover and old-inode lost append control\n";
 }
@@ -668,8 +708,7 @@ void teardown()
         expect(f.wait(job).first != 0, "deadline did not request escalation");
         until([&] { return !same(helper); }, "TERM-ignoring escape received KILL");
         const auto q = f.output({"queue"});
-        expect(contains(q, "ORPHAN-UNCERTAIN"), "unknown launch closure released after teardown");
-        f.output({"reconcile", "1", "--proof", "test gate confirmed escaped process exited after KILL"});
+        expect(contains(q, "booked_cpu=0"), "observed guard stop did not release after teardown");
     }
     {
         Fixture f;
@@ -689,6 +728,44 @@ void teardown()
         expect(f.wait(stopped).first != 0 && f.wait(waiting).first == 0, "kernel failed to release transaction");
     }
     std::cout << "I10/I11/I13 restricted visibility, escaped TERM-ignoring child and transaction-owner loss\n";
+}
+
+void raw_mpi(const std::string& launcher, const std::string& rank)
+{
+    Fixture f;
+    const auto front = f.start({"run", "-n", "2", "--mem", "0.2GiB", "--disk", "0", "--",
+                                launcher, "-np", "2", "-x", "SC_MPI_SECS", rank, "1"},
+                               {{"LSCHED_FIXTURE_CWD", "1"}, {"SC_MPI_SECS", "30"}});
+    const auto l = f.from_queue(1, "launcher");
+    for (const auto name : {"rank.0.log", "rank.1.log"}) {
+        const auto path = f.root / name;
+        until([&] { return contains(read(path), "after_allreduce=0"); }, "raw MPI collective", 8);
+        std::istringstream in(read(path));
+        std::string stamp, pid_text, fd, pgid, sid;
+        in >> stamp >> pid_text >> fd >> pgid >> sid;
+        const auto p = process(std::atoi(pid_text.substr(4).c_str()));
+        expect(p.pid, "raw MPI rank identity");
+        f.known.push_back(p);
+        std::cout << "raw MPI " << name << ' ' << fd << ' ' << pgid << ' ' << sid
+                  << " launcher-session=" << l.pid << '\n';
+        expect(fd == "fd71=-1" && signal_to(p, SIGSTOP), "raw MPI failed FD/stop probe");
+    }
+    // Observe at least one roster sample before removing the launcher.
+    std::this_thread::sleep_for(500ms);
+    expect(signal_to(l, SIGKILL), "remove raw launcher");
+    until([&] { return contains(f.output({"history"}), "launcher reaped"); }, "raw MPI launcher reaped");
+    std::this_thread::sleep_for(500ms);
+    for (const auto p : f.known) expect(same(p), "raw MPI rank did not survive its launcher");
+    expect(contains(f.output({"queue"}), "booked_cpu=2"), "raw MPI lost its charge with live ranks");
+    for (const auto p : f.known) expect(signal_to(p, SIGKILL), "clean up raw probe rank");
+    expect(f.wait(front).first != 0, "raw killed launcher status");
+    const auto h = f.output({"history"});
+    expect(contains(f.output({"queue"}), "ORPHAN-UNCERTAIN")
+           && contains(h, "MPI launch requires an ownership declaration")
+           && (contains(h, "waited_roster=1") || contains(h, "waited_session=1")),
+           "raw MPI did not fail closed with session or roster evidence:\n" + h);
+    std::cout << h.substr(h.find("FINISH"), h.find("ORPHAN") - h.find("FINISH")) << '\n';
+    f.output({"reconcile", "1", "--proof", "fixture observed both rank identities and launcher exit"});
 }
 
 void mpi_matrix(const std::string& launcher, const std::string& rank, const std::string& interposer)
@@ -816,6 +893,7 @@ int main(int argc, char** argv)
     if (argc > 1 && (std::string_view(argv[1]) == "helper" || std::string_view(argv[1]) == "emit"
                      || std::string_view(argv[1]) == "lock-fd" || std::string_view(argv[1]) == "launch-mpi"
                      || std::string_view(argv[1]) == "ordered" || std::string_view(argv[1]) == "legacy"
+                     || std::string_view(argv[1]) == "fd-report"
                      || std::string_view(argv[1]) == "peer-loop")) return actor(argc, argv);
     try {
         expect(argc == 2 || (argc == 6 && std::string_view(argv[2]) == "--mpi"),
@@ -824,6 +902,7 @@ int main(int argc, char** argv)
         self = fs::absolute(argv[0]).string();
         std::cout << std::unitbuf;
         if (argc == 6) {
+            raw_mpi(fs::absolute(argv[3]).string(), fs::absolute(argv[4]).string());
             mpi_matrix(fs::absolute(argv[3]).string(), fs::absolute(argv[4]).string(), fs::absolute(argv[5]).string());
             return 0;
         }

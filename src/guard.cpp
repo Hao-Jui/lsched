@@ -113,22 +113,6 @@ void uncertain(Store& store, Record& r, bool known, std::string reason)
     advance(store, r, "ORPHAN", r.note);
 }
 
-bool finish(Store& store, Record& r, Fd& shared, std::string_view proof)
-{
-    for (int i = 0; i < 12; ++i) {
-        {
-            const auto lease = store.lock();
-            r = store.read("live", r.id);
-            if (r.gate != Gate::closed) return false;
-            shared.close();
-            auto ex = token(store.root / key("live", r.id) / "token", LOCK_EX);
-            if (retire(store, r, ex, proof)) return true;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    return false;
-}
-
 void close_gate(Store& store, Record& r, std::string_view type, std::string_view note)
 {
     const auto lease = store.lock();
@@ -138,17 +122,21 @@ void close_gate(Store& store, Record& r, std::string_view type, std::string_view
     advance(store, r, type, r.note);
 }
 
-int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t child, Kernel initial)
+int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t child, Kernel initial, bool mpi)
 {
     int status = 0;
-    bool reaped = false, complete = true, stopped = false, abnormal = false;
+    bool reaped = false, complete = true, stopped = false, signaled = false, guard_stop = false;
     Tick stop_at = 0, over_cpu_at = 0, prior_tick = now();
     std::uint64_t peak = 0, peak_rss = 0, sampled_cpu = 0;
     bool footprint_reported = false, cpu_reported = false;
     std::map<pid_t, std::pair<Identity, std::uint64_t>> last;
-    std::map<pid_t, Identity> roster;
+    std::map<pid_t, Identity> roster, term_sent;
+    const auto token_path = store.root / key("live", r.id) / "token";
+    const auto launcher = r.launcher;
+    bool waited_for_token = false, waited_for_session = false, waited_for_roster = false;
     if (r.launcher.pid > 1) roster.emplace(r.launcher.pid, r.launcher);
     std::string reason = "normal";
+    fault("before-scan", store.root);
     for (;;) {
         if (!reaped) {
             const auto result = waitpid(child, &status, WNOHANG);
@@ -157,14 +145,16 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
                 // Close authorization before examining the final roster. Any
                 // preexisting SH attachment can still block the EX probe.
                 close_gate(store, r, "DRAIN", "launcher reaped");
-                abnormal = WIFSIGNALED(status) || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+                signaled = !WIFEXITED(status);
             } else if (result < 0 && errno != EINTR) {
                 uncertain(store, r, true, "launcher reap unavailable");
                 return 1;
             }
         }
-        const auto identities = discover(reaped ? Identity{} : r.launcher, inode, complete);
-        for (const auto& p : identities) roster[p.pid] = p;
+        const auto scan = discover(launcher, inode, roster);
+        complete = scan.complete;
+        mpi |= scan.mpi;
+        for (const auto& p : scan.owned) roster[p.pid] = p;
         std::vector<Identity> changes, active;
         std::uint64_t footprint = 0, rss = 0, cpu = 0;
         for (const auto& [pid, p] : roster) {
@@ -215,39 +205,79 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
             else if (k.swapouts != initial.swapouts) reason = "swapouts";
             else if (k.pressure != 1) reason = "pressure";
             else if (r.deadline && t >= r.deadline) reason = "limit";
-            else if (abnormal && !active.empty()) reason = "launcher-failed";
+            else if (signaled && !active.empty()) reason = "launcher-failed";
             if (reason != "normal") {
                 stopped = true;
+                guard_stop = !signaled;
                 stop_at = t;
                 close_gate(store, r, "STOP", reason + " " + sample_text(k));
             }
         }
         if (stopped) {
-            // Only signal ownership linked by a live ancestry or the designated
-            // token FD. A saved PGID cannot authorize delivery.
-            for (const auto& p : active) deliver(p, t - stop_at >= 5 * second ? SIGKILL : SIGTERM);
-            if (t - stop_at >= store.config.teardown && (!reaped || !active.empty())) {
-                uncertain(store, r, !active.empty(), "teardown grace exhausted");
-                return 1;
+            // Signal only identities established by the live job, its
+            // ancestry, or its token. A saved session/PGID alone is a fence.
+            for (const auto& p : active) {
+                if (t - stop_at >= 5 * second) deliver(p, SIGKILL);
+                else if (const auto it = term_sent.find(p.pid); it == term_sent.end() || it->second != p) {
+                    if (deliver(p, SIGTERM)) term_sent[p.pid] = p;
+                }
             }
         }
-        if (reaped && active.empty()) {
-            std::string proof;
-            {
+        if (reaped) {
+            waited_for_session |= scan.session_live;
+            waited_for_roster |= !active.empty();
+        }
+        if (reaped) {
+            const bool certified = r.coverage == Coverage::local || r.coverage == Coverage::leaf;
+            const bool allow_closure = certified
+                ? !signaled || r.coverage == Coverage::leaf
+                : r.coverage == Coverage::unknown && !mpi && (!signaled || guard_stop);
+            Fd exclusive;
+            if (complete && allow_closure) {
+                shared.close();
+                exclusive = token(token_path, LOCK_EX);
+                if (!exclusive) waited_for_token = true;
+                else if (!active.empty() || scan.session_live) exclusive.close();
+                else {
+                    const auto final = discover(launcher, inode, roster);
+                    complete &= final.complete && token_inode(exclusive.value, inode);
+                    mpi |= final.mpi;
+                    if (final.session_live || !final.owned.empty()) {
+                        waited_for_session |= final.session_live;
+                        waited_for_roster |= !final.owned.empty();
+                        for (const auto& p : final.owned) roster[p.pid] = p;
+                        exclusive.close();
+                    }
+                }
+            }
+            if (active.empty() && (!scan.session_live || !complete)
+                && (exclusive || !complete || !allow_closure)) {
+                const int result = WIFEXITED(status) && (!stopped || WEXITSTATUS(status) != 0) ? WEXITSTATUS(status) : 1;
                 const auto lease = store.lock();
                 r = store.read("live", r.id);
-                proof = reason + " status=" + std::to_string(status) + " peak_bytes=" + std::to_string(peak)
+                const auto proof = reason + " status=" + std::to_string(status) + " peak_bytes=" + std::to_string(peak)
                     + " peak_rss_bytes=" + std::to_string(peak_rss)
                     + " sampled_cpu_ns=" + std::to_string(sampled_cpu)
+                    + " visibility=" + std::to_string(complete)
+                    + " waited_token=" + std::to_string(waited_for_token)
+                    + " waited_session=" + std::to_string(waited_for_session)
+                    + " waited_roster=" + std::to_string(waited_for_roster)
                     + " " + sample_text(k) + " " + peers(store, r.id);
                 advance(store, r, "FINISH", proof);
+                if (complete && (certified || !mpi) && r.gate == Gate::closed
+                    && retire(store, r, exclusive, certified ? "certified local closure; " + proof
+                                                             : "observed local closure; " + proof))
+                    return result;
+                r.state = State::uncertain;
+                r.note = (mpi && !certified ? "MPI launch requires an ownership declaration; "
+                                             : "incomplete launch or termination proof; ") + proof;
+                advance(store, r, "ORPHAN", r.note);
+                return result;
             }
-            if (r.coverage != Coverage::unknown && complete && (!abnormal || r.coverage == Coverage::leaf)) {
-                if (finish(store, r, shared, "certified local closure; " + proof))
-                    return !stopped && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-            }
-            uncertain(store, r, false, "incomplete launch or termination proof; " + proof);
-            return !stopped && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        }
+        if (stopped && t - stop_at >= store.config.teardown) {
+            uncertain(store, r, !active.empty() || scan.session_live || waited_for_token, "teardown grace exhausted");
+            return WIFEXITED(status) && reaped && WEXITSTATUS(status) != 0 ? WEXITSTATUS(status) : 1;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(330));
     }
@@ -281,31 +311,33 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, char* 
         return 1;
     }
     const auto environment = marker(store, r, inode);
-    Pipe exec_gate;
+    Pipe exec_gate, session_ready;
     fault("before-fork", store.root);
     const auto child = fork();
     if (child < 0) return 1;
     if (!child) {
         exec_gate.write.close();
+        session_ready.read.close();
         signal(SIGINT, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
-        if (setpgid(0, 0) || !receive(exec_gate.read, 'X')) _exit(125);
+        if (setsid() < 0 || !send(session_ready.write, 'S') || !receive(exec_gate.read, 'X')) _exit(125);
         fault("before-exec", store.root);
         if (!install_token(shared, inode) || setenv(marker_key.data(), environment.c_str(), 1)) _exit(125);
         execvp(argv[0], argv);
         _exit(errno == ENOENT ? 127 : 126);
     }
     exec_gate.read.close();
-    setpgid(child, child);
+    session_ready.write.close();
+    const bool session = receive(session_ready.read, 'S');
     fault("forked", store.root);
     const auto launcher = identity(child);
     bool allowed = false;
     {
         const auto lease = store.lock();
         r = store.read("live", r.id);
-        allowed = launcher.pid && r.state == State::prelaunch && r.gate == Gate::authorized
+        allowed = session && launcher.pid && r.state == State::prelaunch && r.gate == Gate::authorized
             && (!r.deadline || r.deadline > now()) && !interrupted();
         if (allowed) {
             r.state = State::running;
@@ -323,7 +355,9 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, char* 
         uncertain(store, r, false, "exec handoff failed");
         return 1;
     }
-    return watch(store, r, std::move(shared), inode, child, initial);
+    bool mpi = false;
+    for (auto a = argv; *a; ++a) mpi |= mpi_launcher(*a);
+    return watch(store, r, std::move(shared), inode, child, initial, mpi);
 }
 }
 
@@ -337,7 +371,7 @@ void install_handlers()
     signal(SIGPIPE, SIG_IGN);
 }
 
-Coverage coverage(const Store& store, char* const argv[])
+Coverage coverage(const Store& store, char* const argv[], bool strict)
 {
     // These system leaf commands have no alternate payload or launcher mode.
     if (leaf(argv[0])) return Coverage::leaf;
@@ -345,6 +379,7 @@ Coverage coverage(const Store& store, char* const argv[])
         std::istringstream lines(read_file(store.root / "ownership.txt"));
         for (std::string line; std::getline(lines, line);) {
             if (line.empty() || line[0] == '#') continue;
+            if (line == "strict") { strict = true; continue; }
             std::istringstream fields(line);
             std::string argument;
             std::size_t i = 0;
@@ -356,7 +391,7 @@ Coverage coverage(const Store& store, char* const argv[])
     } catch (const std::system_error& e) {
         if (e.code().value() != ENOENT) throw;
     }
-    return Coverage::unknown;
+    return strict ? Coverage::strict : Coverage::unknown;
 }
 
 int launch(Store& store, Record r, Fd shared, char* const argv[])
@@ -456,10 +491,19 @@ bool reconcile(Store& store, Id id, std::string_view proof)
     if (r.boot == store.boot && (presence(r.guard) != Presence::gone
         || presence(r.front) != Presence::gone || presence(r.launcher) != Presence::gone
         || std::ranges::any_of(r.roster, [](Identity p) { return presence(p) != Presence::gone; }))) return false;
+    auto exclusive = token(store.root / key("live", id) / "token", LOCK_EX);
+    if (!exclusive) return false;
+    if (r.boot == store.boot && r.launcher.pid) {
+        struct stat inode{};
+        if (fstat(exclusive.value, &inode)) return false;
+        std::map<pid_t, Identity> roster;
+        for (const auto& p : r.roster) roster.emplace(p.pid, p);
+        const auto scan = discover(r.launcher, inode, roster);
+        if (!scan.complete || scan.session_live || !scan.owned.empty()) return false;
+    }
     const auto lease = store.lock();
     const auto current = store.read("live", id);
     if (current.revision != r.revision || current.nonce != r.nonce) return false;
-    auto exclusive = token(store.root / key("live", id) / "token", LOCK_EX);
     return retire(store, r, exclusive, "operator attestation uid=" + std::to_string(geteuid()) + " " + std::string(proof));
 }
 }

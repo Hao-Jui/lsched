@@ -19,7 +19,7 @@ namespace lsched {
 namespace {
 constexpr std::string_view usage_text =
     "lsched run [-n N] [-c N] [--mem SIZE] [-t LIMIT] [--estimate TIME]\n"
-    "           [-p job|timing|baseline] [-J NAME] [--lane LABEL] [--disk GiB] -- program [args...]\n"
+    "           [-p job|timing|baseline] [-J NAME] [--lane LABEL] [--disk GiB] [--strict-closure] -- program [args...]\n"
     "lsched queue | history | cancel ID | reconcile ID --proof TEXT\n"
     "lsched attach -- program [args...]\n";
 
@@ -94,6 +94,7 @@ Tick duration(std::string_view s)
 struct Run {
     Record record;
     std::string disk = "1";
+    bool strict = false;
     char** argv = nullptr;
 };
 Run arguments(int argc, char** argv)
@@ -105,6 +106,7 @@ Run arguments(int argc, char** argv)
     for (; i < argc; ++i) {
         std::string_view option(argv[i]);
         if (option == "--") { ++i; break; }
+        if (option == "--strict-closure") { run.strict = true; continue; }
         if (!option.starts_with('-')) break;
         if (option == "--help" || option == "-h") {
             std::cout << usage_text;
@@ -207,7 +209,7 @@ int run(int argc, char** argv)
         bad("invalid declaration or missing time limit (timing and baseline require at most 15 minutes)");
     job.record.front = identity(getpid());
     if (!job.record.front.pid) throw std::runtime_error("submitter identity unavailable");
-    job.record.coverage = coverage(store, job.argv);
+    job.record.coverage = coverage(store, job.argv, job.strict);
     job.record.request.enforceable = job.record.coverage == Coverage::leaf;
     const auto gate = gate_path();
     auto handle = enqueue(store, std::move(job.record));

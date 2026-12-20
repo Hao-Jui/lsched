@@ -31,7 +31,7 @@ struct Identity {
 };
 
 enum class Gate { sealed, authorized, closed };
-enum class Coverage { unknown, local, leaf };
+enum class Coverage { unknown, local, leaf, strict };
 struct Record {
     Id id = 0;
     State state = State::waiting;

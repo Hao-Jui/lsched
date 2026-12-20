@@ -35,8 +35,9 @@ int main(int argc, char** argv) {
     auto note = [&](const char* stage, int elapsed) {
         timespec now{};
         clock_gettime(CLOCK_MONOTONIC, &now);
-        std::fprintf(out, "%lld.%09ld pid=%d fd71=%d %s=%d\n",
-                     (long long)now.tv_sec, now.tv_nsec, getpid(), fd, stage, elapsed);
+        std::fprintf(out, "%lld.%09ld pid=%d fd71=%d pgid=%d sid=%d marker=%d %s=%d\n",
+                     (long long)now.tv_sec, now.tv_nsec, getpid(), fd, getpgrp(), getsid(0),
+                     getenv("LSCHED_RESERVATION") != nullptr, stage, elapsed);
         std::fflush(out);
     };
     for (int elapsed = 0; ; elapsed += interval) {
