@@ -1,0 +1,313 @@
+#include "queue.hpp"
+#include "accounting.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <set>
+#include <sstream>
+#include <sys/file.h>
+#include <unistd.h>
+
+namespace lsched {
+namespace {
+constexpr Tick stale = 60 * second;
+constexpr Tick lifetime = 3600 * second;
+constexpr auto unlisted = std::numeric_limits<unsigned>::max();
+
+struct Priority {
+    std::map<std::string, unsigned> ranks;
+    std::set<std::string> baseline;
+
+    unsigned rank(const std::string& lane) const
+    {
+        const auto it = ranks.find(lane);
+        return it == ranks.end() ? unlisted : it->second;
+    }
+};
+
+Priority priorities(const Store& store)
+{
+    Priority p;
+    try {
+        std::istringstream lines(read_file(store.root / "priority.txt"));
+        for (std::string line; std::getline(lines, line);) {
+            std::istringstream fields(line);
+            std::string a, b, extra;
+            if (!(fields >> a) || a.starts_with('#')) continue;
+            if (fields >> b) {
+                if (a != "baseline" || !safe_label(b) || (fields >> extra)) return {};
+                p.baseline.insert(b);
+            } else {
+                if (!safe_label(a)) return {};
+                p.ranks.emplace(a, p.ranks.size());
+            }
+        }
+    } catch (const std::system_error& e) {
+        if (e.code().value() != ENOENT) return {};
+    } catch (const std::runtime_error&) {
+        return {};
+    }
+    return p;
+}
+
+std::vector<Record> waiters(Store& store, Tick time)
+{
+    std::vector<Record> result;
+    for (const auto id : store.ids("waiting")) {
+        auto r = store.read("waiting", id);
+        const auto path = store.root / key("waiting", id) / "token";
+        auto unheld = token(path, LOCK_EX);
+        if (!r.ticket && (unheld || r.boot != store.boot || time - r.heartbeat >= stale)) {
+            r.ticket = r.boot != store.boot ? 1 : std::min(time, r.heartbeat + stale);
+            r.eligible = false;
+            ++r.revision;
+            store.commit({update("waiting", r), event(r, "TICKET", "waiter-dead-or-stale")});
+        }
+        if (r.ticket && unheld && (r.boot != store.boot || time - r.ticket >= lifetime)) {
+            store.commit({relocate("waiting", "retired/wait", r.id)});
+            continue;
+        }
+        result.push_back(std::move(r));
+    }
+    return result;
+}
+
+bool matches(const Record& a, const Record& b)
+{
+    const auto& x = a.request;
+    const auto& y = b.request;
+    return a.lane == b.lane && a.label == b.label && a.command == b.command
+        && x.kind == y.kind && x.bytes == y.bytes && x.cpu == y.cpu
+        && x.limit == y.limit && x.estimate == y.estimate && x.covered == y.covered;
+}
+
+std::optional<Drain> prior(const Store& store)
+{
+    try {
+        std::istringstream in(read_file(store.root / "drain"));
+        Drain d{};
+        std::string boot, extra;
+        if ((in >> boot >> d.head >> d.start) && !(in >> extra) && boot == store.boot && d.head && d.start > 0)
+            return d;
+    } catch (const std::system_error& e) {
+        if (e.code().value() != ENOENT) throw;
+    }
+    return {};
+}
+Change drain_change(const Store& store, std::optional<Drain> d)
+{
+    return {Change::write, "drain", store.boot + " " + std::to_string(d ? d->head : 0)
+        + " " + std::to_string(d ? d->start : 0) + "\n"};
+}
+}
+
+Handle enqueue(Store& store, Record request)
+{
+    const auto lease = store.lock();
+    const auto time = now();
+    for (auto r : waiters(store, time)) {
+        if (r.lane != request.lane || r.label != request.label) continue;
+        if (!r.ticket || !matches(r, request)) throw std::runtime_error("waiting label already in use");
+        auto fd = token(store.root / key("waiting", r.id) / "token", LOCK_EX);
+        if (!fd) throw std::runtime_error("ticket owner still holds its token");
+        r.ticket = 0;
+        r.heartbeat = time;
+        r.front = request.front;
+        r.hold.clear();
+        r.eligible = false;
+        ++r.revision;
+        store.commit({update("waiting", r), event(r, "REATTACH", "ticket")});
+        return {r.id, std::move(fd)};
+    }
+    request.id = store.allocate();
+    request.created = request.heartbeat = time;
+    request.boot = store.boot;
+    request.nonce = unique_nonce();
+    request.uid = geteuid();
+    auto fd = store.stage(request.id, request, LOCK_EX);
+    fault("waiter-staged", store.root);
+    store.commit({relocate("stage", "waiting", request.id), event(request, "ENQ", "queued")});
+    return {request.id, std::move(fd)};
+}
+
+std::vector<Record> live(Store& store, bool& good)
+{
+    std::vector<Record> records;
+    for (const Id id : store.ids("live")) {
+        try {
+            records.push_back(store.read("live", id));
+        } catch (const std::runtime_error&) {
+            good = false;
+        }
+    }
+    return records;
+}
+
+std::vector<Record> reservations(Store& store)
+{
+    const auto lease = store.lock();
+    bool good = true;
+    return live(store, good);
+}
+
+void advance(Store& store, Record& r, std::string_view type, std::string_view detail)
+{
+    ++r.revision;
+    std::vector<Change> changes{update("live", r)};
+    if (!type.empty()) changes.push_back(event(r, type, detail));
+    store.commit(changes);
+}
+
+bool retire(Store& store, Record& r, Fd& exclusive, std::string_view proof)
+{
+    if (!exclusive) return false;
+    if (r.state != State::released) {
+        r.note = proof;
+        r.state = State::released;
+        r.gate = Gate::closed;
+        advance(store, r);
+        fault("terminal", store.root);
+    }
+    store.commit({event(r, "END", r.note), relocate("live", "retired/job", r.id)});
+    return true;
+}
+
+void recover(Store& store, const HealthMap& health, std::vector<Record>& records)
+{
+    for (auto& r : records) {
+        const auto it = health.find(r.id);
+        const bool witnessed = it != health.end() && it->second.guard == r.guard;
+        const bool guard_alive = witnessed && it->second.alive && r.boot == store.boot;
+        const bool front_alive = witnessed && it->second.front == r.front
+            && it->second.front_alive && r.boot == store.boot;
+        if ((guard_alive || (r.state == State::prelaunch && front_alive))
+            && r.state != State::released) continue;
+        Fd ex = token(store.root / key("live", r.id) / "token", LOCK_EX);
+        if (r.state == State::released) {
+            if (!retire(store, r, ex, r.note)) throw std::runtime_error("terminal token contention");
+            continue;
+        }
+        if (ex && r.boot != store.boot && r.request.covered) {
+            retire(store, r, ex, "verified different boot for a certified local command");
+            continue;
+        }
+        if (ex && r.state == State::prelaunch && r.gate == Gate::sealed) {
+            retire(store, r, ex, "start authorization never issued and staging token closed");
+            continue;
+        }
+        if (!witnessed && r.boot == store.boot) continue;
+        const bool known = (!ex || (witnessed && it->second.survivors)) && r.boot == store.boot;
+        const auto state = known ? State::accounted : State::uncertain;
+        if (r.state != state) {
+            r.state = state;
+            r.gate = Gate::closed;
+            r.note = known ? "supervisor lost with live ownership evidence" : "no complete termination proof";
+            advance(store, r, "ORPHAN", r.note);
+        }
+    }
+    std::erase_if(records, [](const Record& r) { return r.state == State::released; });
+}
+
+Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, bool pressure)
+{
+    const auto lease = store.lock();
+    const auto time = now();
+    bool good = true;
+    auto active = live(store, good);
+    recover(store, health, active);
+    auto pending = waiters(store, time);
+    const auto priority = priorities(store);
+    std::vector<Reservation> reservations;
+    std::vector<Waiter> wait;
+    Record* self = nullptr;
+    for (auto& r : pending) {
+        if (r.id == id && !r.ticket) {
+            self = &r;
+            r.heartbeat = time;
+            r.eligible = disk;
+        }
+        wait.push_back({r.id, r.request, priority.rank(r.lane), r.age,
+                        r.eligible && !r.ticket, priority.baseline.contains(r.lane)});
+    }
+    for (const auto& r : active) {
+        const auto it = health.find(r.id);
+        const bool enforcing = r.request.covered && r.boot == store.boot && r.deadline > time
+            && it != health.end() && it->second.guard == r.guard && it->second.enforcing;
+        reservations.push_back({r.id, r.request, r.state,
+                                enforcing ? std::optional(r.deadline + store.config.teardown) : std::nullopt});
+    }
+    const auto previous = prior(store);
+    auto decision = decide(store.config, reservations, wait, id, {time, pressure, disk, good}, previous);
+    std::vector<Change> changes;
+    if (decision.drain != previous && decision.reason != Reason::disk && decision.reason != Reason::pressure
+        && decision.reason != Reason::corrupt) changes.push_back(drain_change(store, decision.drain));
+    if (!self || decision.action != Decision::grant) {
+        if (self) {
+            const auto reason = std::string(name(decision.reason));
+            if (self->hold != reason) {
+                self->hold = reason;
+                ++self->revision;
+                changes.push_back(event(*self, "HOLD", reason));
+            }
+            changes.push_back(update("waiting", *self));
+        }
+        store.commit(changes);
+        return {decision, {}, Fd{}};
+    }
+    auto reservation = *self;
+    reservation.state = State::prelaunch;
+    reservation.deadline = reservation.request.limit ? time + reservation.request.limit : 0;
+    reservation.note = "start gate sealed";
+    ++reservation.revision;
+    auto fd = store.stage(id, reservation, LOCK_SH);
+    fault("admission-staged", store.root);
+    changes.push_back(relocate("stage", "live", id));
+    changes.push_back(relocate("waiting", "retired/wait", id));
+    changes.push_back(event(reservation, "ADMIT", totals_text(store.config, active)));
+    for (auto& r : pending) {
+        if (r.id == id || r.ticket || !r.eligible
+            || (r.request.kind == Class::baseline && !priority.baseline.contains(r.lane))) continue;
+        if (r.age < store.config.job_age) {
+            ++r.age;
+            changes.push_back(update("waiting", r));
+        }
+    }
+    store.commit(changes);
+    fault("admitted", store.root);
+    return {decision, reservation, std::move(fd)};
+}
+
+void queue_report(Store& store, const HealthMap& health, std::ostream& out)
+{
+    const auto lease = store.lock();
+    const auto priority = priorities(store);
+    bool good = true;
+    auto records = live(store, good);
+    recover(store, health, records);
+    const auto line = [&](const Record& r, std::string_view code) {
+        out << r.id << ' ' << code << ' ' << name(r.request.kind) << " lane=" << r.lane
+            << " name=" << r.label << " cpu=" << r.request.cpu << " GiB="
+            << static_cast<double>(r.request.bytes) / gib;
+    };
+    for (const auto& r : records) {
+        line(r, name(r.state));
+        out << " guard=" << r.guard.pid << " launcher=" << r.launcher.pid
+            << " roster=" << r.roster.size() << " coverage=" << (r.request.covered ? "local" : "unknown")
+            << " elapsed_s=" << (r.boot == store.boot ? (now() - r.created) / second : 0)
+            << " reason=" << r.note << '\n';
+    }
+    if (!good) {
+        for (const Id id : store.ids("live")) {
+            try { store.read("live", id); }
+            catch (const std::runtime_error&) { out << id << " ORPHAN-UNCERTAIN unreadable-record\n"; }
+        }
+        out << "HOLD corrupt-state\n";
+    }
+    for (const auto& r : waiters(store, now())) {
+        line(r, r.ticket ? "TICKET" : "WAITING");
+        out << " priority=" << priority.rank(r.lane) << " age=" << r.age << " reason=" << r.hold << '\n';
+    }
+    if (const auto d = prior(store)) out << "DRAIN head=" << d->head << " projected_tick=" << d->start << '\n';
+    out << totals_text(store.config, records) << '\n';
+}
+}
