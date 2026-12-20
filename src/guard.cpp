@@ -2,6 +2,7 @@
 #include "accounting.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -283,7 +284,7 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
     }
 }
 
-int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, char* const argv[])
+int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, const std::string& disk, char* const argv[])
 {
     gate.write.close();
     ready.read.close();
@@ -310,7 +311,17 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, char* 
         uncertain(store, r, false, "kernel preflight failed after authorization");
         return 1;
     }
-    const auto environment = marker(store, r, inode);
+    std::ostringstream memory;
+    memory << std::fixed << std::setprecision(16) << static_cast<double>(r.request.bytes) / gib;
+    const std::array<std::pair<const char*, std::string>, 7> environment{{
+        {marker_key.data(), marker(store, r, inode)},
+        {"LSCHED_DEPLOYMENT_ROOT", store.root.string()},
+        {"LSCHED_LANE", r.lane},
+        {"LSCHED_LABEL", r.label},
+        {"LSCHED_CLASS", std::string(name(r.request.kind))},
+        {"LSCHED_CPU", std::to_string(r.request.cpu)},
+        {"LSCHED_MEM_GIB", memory.str()}
+    }};
     Pipe exec_gate, session_ready;
     fault("before-fork", store.root);
     const auto child = fork();
@@ -324,7 +335,9 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, char* 
         signal(SIGPIPE, SIG_DFL);
         if (setsid() < 0 || !send(session_ready.write, 'S') || !receive(exec_gate.read, 'X')) _exit(125);
         fault("before-exec", store.root);
-        if (!install_token(shared, inode) || setenv(marker_key.data(), environment.c_str(), 1)) _exit(125);
+        if (!install_token(shared, inode) || setenv("LSCHED_DISK_GIB", disk.c_str(), 1)) _exit(125);
+        for (const auto& [key, value] : environment)
+            if (setenv(key, value.c_str(), 1)) _exit(125);
         execvp(argv[0], argv);
         _exit(errno == ENOENT ? 127 : 126);
     }
@@ -394,13 +407,13 @@ Coverage coverage(const Store& store, char* const argv[], bool strict)
     return strict ? Coverage::strict : Coverage::unknown;
 }
 
-int launch(Store& store, Record r, Fd shared, char* const argv[])
+int launch(Store& store, Record r, Fd shared, const std::string& disk, char* const argv[])
 {
     Pipe gate, ready;
     const auto guard = fork();
     if (guard < 0) return 1;
     if (!guard) {
-        try { _exit(supervise(store, r, std::move(shared), gate, ready, argv)); }
+        try { _exit(supervise(store, r, std::move(shared), gate, ready, disk, argv)); }
         catch (const std::exception& e) {
             dprintf(STDERR_FILENO, "lsched guard: %s\n", e.what());
             _exit(1);

@@ -228,7 +228,7 @@ int run(int argc, char** argv)
             std::cerr << "ADMIT " << handle.id;
             if (!report.empty()) std::cerr << ' ' << report;
             std::cerr << '\n';
-            return launch(store, *attempt.reservation, std::move(attempt.token), job.argv);
+            return launch(store, *attempt.reservation, std::move(attempt.token), job.disk, job.argv);
         }
         if (attempt.decision.reason == Reason::missing) throw std::runtime_error("waiter expired");
         auto reason = std::string(name(attempt.decision.reason));

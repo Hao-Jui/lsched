@@ -80,3 +80,21 @@ thresholds and acceptance. See [migration](docs/migration.md) for cutover.
 Automatic orphan termination, advanced cancellation, agent lifecycle
 ties, persistent submission, RunController integration, dated reservations,
 dependency graphs, preemption and any daemon.
+
+## Legacy calendar transition
+
+Use `lsched run … -- lsched-legacy MINUTES WORKTREE -- PROGRAM …` while
+legacy-only sessions remain active. The bridge books the reservation's
+declared memory, CPU and disk through that worktree's calendar before
+starting the payload. Use a unique lane and job-name pair per booking.
+It prints each legacy HOLD reason once. The booking minutes must cover
+the foreground workload and its teardown. For timing, the bridge owns
+the existing timing directory through the workload.
+
+Waits follow lsched reservation → legacy booking → legacy timing lock
+(when applicable) → build lock → suite lock. Legacy-only lanes never take
+an lsched reservation, so they cannot form a cycle through lsched.
+The bridge releases its booking before retrying a busy timing lock.
+Mixed legacy calendar writes retain their existing race with other
+legacy callers. See [migration](docs/migration.md) for the suite-lock
+rule during the transition and the quiet point for deleting the bridge.
