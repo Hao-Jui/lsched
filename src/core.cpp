@@ -29,6 +29,20 @@ void add(Totals& t, const Config& cfg, const Request& q)
     ++t.jobs;
 }
 
+Reason nested_fit(const Request& parent, std::span<const Reservation> siblings, const Request& child)
+{
+    auto cpu = parent.cpu;
+    auto bytes = parent.bytes;
+    for (const auto& sibling : siblings) {
+        if (!charged(sibling.state)) continue;
+        cpu -= std::min(cpu, sibling.request.cpu);
+        bytes -= std::min(bytes, sibling.request.bytes);
+    }
+    if (child.cpu > cpu) return Reason::cpu;
+    if (child.bytes > bytes) return Reason::memory;
+    return Reason::ready;
+}
+
 std::string_view name(Class value)
 {
     switch (value) {

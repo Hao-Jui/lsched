@@ -33,6 +33,7 @@ Change event(const Record& r, std::string_view type, std::string_view detail)
         << '\t' << now() << '\t' << type << '\t' << r.id << '\t' << r.lane << '\t' << r.label
         << '\t' << name(r.request.kind) << '\t' << r.request.cpu << '\t' << r.request.bytes
         << '\t' << field(detail);
+    if (r.parent) row << " parent=" << r.parent;
     const auto data = row.str();
     return {Change::append, "history/" + stamp.substr(0, 7) + ".tsv",
             std::to_string(data.size()) + '\t' + data + '\n'};
@@ -42,7 +43,7 @@ std::string totals_text(const Config& cfg, const std::vector<Record>& records, I
 {
     Totals totals;
     for (const auto& r : records)
-        if (r.id != except && charged(r.state)) add(totals, cfg, r.request);
+        if (!r.parent && r.id != except && charged(r.state)) add(totals, cfg, r.request);
     std::ostringstream out;
     out << "booked_cpu=" << totals.cpu << " booked_GiB=" << std::setprecision(6)
         << static_cast<double>(totals.bytes) / gib << " jobs=" << totals.jobs

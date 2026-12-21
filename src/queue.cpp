@@ -161,7 +161,14 @@ void advance(Store& store, Record& r, std::string_view type, std::string_view de
 
 bool retire(Store& store, Record& r, Fd& exclusive, std::string_view proof)
 {
-    if (!exclusive) return false;
+    if (!exclusive || !r.children.empty()) return false;
+    std::vector<Change> changes;
+    if (r.parent) {
+        auto parent = store.read("live", r.parent);
+        if (std::erase(parent.children, r.id) != 1) throw std::runtime_error("missing nested membership");
+        ++parent.revision;
+        changes.push_back(update("live", parent));
+    }
     if (r.state != State::released) {
         r.note = proof;
         r.state = State::released;
@@ -169,13 +176,18 @@ bool retire(Store& store, Record& r, Fd& exclusive, std::string_view proof)
         advance(store, r);
         fault("terminal", store.root);
     }
-    store.commit({event(r, "END", r.note), relocate("live", "retired/job", r.id)});
+    changes.push_back(event(r, "END", r.note));
+    changes.push_back(relocate("live", "retired/job", r.id));
+    store.commit(changes);
     return true;
 }
 
 void recover(Store& store, const HealthMap& health, std::vector<Record>& records)
 {
-    for (auto& r : records) {
+    for (auto it_record = records.rbegin(); it_record != records.rend(); ++it_record) {
+        auto& r = *it_record;
+        // A descendant may already have removed itself from this record.
+        if (!r.children.empty()) r = store.read("live", r.id);
         const auto it = health.find(r.id);
         const bool witnessed = it != health.end() && it->second.guard == r.guard;
         const bool guard_alive = witnessed && it->second.alive && r.boot == store.boot;
@@ -188,16 +200,14 @@ void recover(Store& store, const HealthMap& health, std::vector<Record>& records
             if (!retire(store, r, ex, r.note)) throw std::runtime_error("terminal token contention");
             continue;
         }
-        if (ex && r.boot != store.boot && (r.coverage == Coverage::local || r.coverage == Coverage::leaf)) {
-            retire(store, r, ex, "verified different boot for a certified local command");
-            continue;
-        }
+        if (ex && r.boot != store.boot && (r.coverage == Coverage::local || r.coverage == Coverage::leaf)
+            && retire(store, r, ex, "verified different boot for a certified local command")) continue;
         if (ex && r.state == State::prelaunch && r.gate == Gate::sealed) {
             retire(store, r, ex, "start authorization never issued and staging token closed");
             continue;
         }
         if (!witnessed && r.boot == store.boot) continue;
-        const bool known = (!ex || (witnessed && it->second.survivors)) && r.boot == store.boot;
+        const bool known = (!ex || !r.children.empty() || (witnessed && it->second.survivors)) && r.boot == store.boot;
         const auto state = known ? State::accounted : State::uncertain;
         if (r.state != state) {
             r.state = state;
@@ -233,6 +243,7 @@ Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, boo
                         r.eligible && !r.ticket, priority.baseline.contains(r.lane)});
     }
     for (const auto& r : active) {
+        if (r.parent) continue;
         const auto it = health.find(r.id);
         const bool enforcing = r.request.enforceable && r.boot == store.boot && r.deadline && r.deadline + store.config.teardown > time
             && it != health.end() && it->second.guard == r.guard && it->second.enforcing;
@@ -294,6 +305,7 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out)
     };
     for (const auto& r : records) {
         line(r, name(r.state));
+        if (r.parent) out << " nested_parent=" << r.parent;
         out << " guard=" << r.guard.pid << " launcher=" << r.launcher.pid
             << " roster=" << r.roster.size() << " coverage="
             << (r.coverage == Coverage::leaf ? "leaf" : r.coverage == Coverage::local ? "local" : r.coverage == Coverage::strict ? "strict" : "unknown")

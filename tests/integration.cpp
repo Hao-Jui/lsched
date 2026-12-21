@@ -684,6 +684,66 @@ void lifecycle()
     std::cout << "I4/I11/I13 stale signal version, FD containment, disk gate, nesting and scoped cancel\n";
 }
 
+void nested_siblings()
+{
+    Fixture f;
+    const auto mark = (f.root / "outer-marker").string();
+    const auto parent = f.start({"run", "-c", "2", "--mem", "512MiB", "--", self, "helper", mark, "marker"});
+    until([&] { return !read(mark).empty(); }, "outer reservation marker");
+    const Env outer{{"LSCHED_RESERVATION", read(mark)}};
+    const auto args = [](const std::string& mem, const std::string& cpu, const std::string& seconds) {
+        return Args{"run", "--mem", mem, "-c", cpu, "--", "/bin/sleep", seconds};
+    };
+    const auto first = f.start(args("384MiB", "1", "2"), outer);
+    f.from_queue(2, "launcher");
+    const auto cpu = f.cmd(args("64MiB", "2", ".05"), outer);
+    expect(cpu.first != 0 && contains(cpu.second, "nested-envelope-cpu"), "concurrent nested CPU oversubscription");
+    const auto memory = f.cmd(args("256MiB", "1", ".05"), outer);
+    expect(memory.first != 0 && contains(memory.second, "nested-envelope-memory"), "concurrent nested memory oversubscription");
+
+    const auto second = f.start(args("128MiB", "1", "1"), outer);
+    f.from_queue(3, "launcher");
+    auto q = f.output({"queue"});
+    expect(occurrences(q, "nested_parent=1 ") == 2 && contains(q, "booked_cpu=2 booked_GiB=0.5 jobs=1"),
+           "fitting children are counted twice or did not overlap");
+    expect(f.wait(second).first == 0 && f.wait(first).first == 0, "fitting sibling exits");
+    expect(f.cmd(args("512MiB", "2", ".05"), outer).first == 0, "clean child did not free its share");
+    std::cout << "nested siblings: CPU and memory refusals, fitting overlap and clean release\n";
+
+    const auto victim = f.start(args("512MiB", "2", "5"), outer);
+    const auto launch = f.from_queue(5, "launcher");
+    const auto guard = f.from_queue(5, "guard");
+    expect(signal_to(guard, SIGSTOP) && signal_to(launch, SIGKILL), "pause proof and kill nested launcher");
+    until([&] { return !same(launch); }, "nested launcher killed");
+    const auto premature = f.cmd(args("128MiB", "1", ".05"), outer);
+    expect(premature.first != 0 && contains(premature.second, "nested-envelope-cpu"),
+           "nested share freed before closure proof");
+    expect(signal_to(guard, SIGCONT) && f.wait(victim).first != 0, "finish killed leaf's proof");
+    expect(f.cmd(args("512MiB", "2", ".05"), outer).first == 0, "proved killed child did not free its share");
+    std::cout << "nested siblings: killed launcher remained charged until supervisor proved closure\n";
+
+    const auto inner_mark = (f.root / "inner-marker").string();
+    const auto inner = f.start({"run", "--mem", "256MiB", "--", self, "helper", inner_mark, "marker"}, outer);
+    until([&] { return !read(inner_mark).empty(); }, "inner reservation marker");
+    const Env inner_env{{"LSCHED_RESERVATION", read(inner_mark)}};
+    const auto grandchild = f.start(args("256MiB", "1", "1"), inner_env);
+    f.from_queue(8, "launcher");
+    const auto depth_refusal = f.cmd(args("128MiB", "1", ".05"), inner_env);
+    expect(depth_refusal.first != 0 && contains(depth_refusal.second, "nested-envelope-cpu"),
+           "grandchild exceeded immediate parent");
+    expect(f.cmd(args("256MiB", "1", ".05"), outer).first == 0,
+           "grandchild was double charged against the ancestor");
+    expect(f.wait(grandchild).first == 0, "grandchild exit");
+    f.output({"cancel", "7"});
+    expect(f.wait(inner).first != 0, "cancel inner reservation");
+    const auto h = f.output({"history"});
+    expect(occurrences(h, "\tENQ\t") == 1 && occurrences(h, "\tADMIT\t") == 1
+           && !contains(q, "WAITING"), "nested submissions entered the admission queue");
+    f.output({"cancel", "1"});
+    expect(f.wait(parent).first != 0 && contains(f.output({"queue"}), "booked_cpu=0"), "outer closure");
+    std::cout << "nested siblings: depth two, immediate envelope and one machine admission\n";
+}
+
 void migration()
 {
     Fixture f;
@@ -937,6 +997,7 @@ int main(int argc, char** argv)
         tickets();
         lifecost();
         lifecycle();
+        nested_siblings();
         migration();
         teardown();
         faults();

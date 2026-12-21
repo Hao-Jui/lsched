@@ -274,8 +274,9 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
                                                              : "observed local closure; " + proof))
                     return result;
                 r.state = State::uncertain;
-                r.note = (mpi && !certified ? "MPI launch requires an ownership declaration; "
-                                             : "incomplete launch or termination proof; ") + proof;
+                r.note = (!r.children.empty() ? "unclosed nested reservations; "
+                           : mpi && !certified ? "MPI launch requires an ownership declaration; "
+                                               : "incomplete launch or termination proof; ") + proof;
                 advance(store, r, "ORPHAN", r.note);
                 return result;
             }
@@ -339,6 +340,9 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, const 
         signal(SIGPIPE, SIG_DFL);
         if (setsid() < 0 || !send(session_ready.write, 'S') || !receive(exec_gate.read, 'X')) _exit(125);
         fault("before-exec", store.root);
+        // The nested guard keeps the parent pin. Its launcher inherits the
+        // nested token in the standard slot and the pin closes on exec.
+        if (r.parent && shared.value != token_fd) close(token_fd);
         if (!install_token(shared, inode) || setenv("LSCHED_DISK_GIB", disk.c_str(), 1)) _exit(125);
         for (const auto& [key, value] : environment)
             if (setenv(key, value.c_str(), 1)) _exit(125);
@@ -457,34 +461,113 @@ int launch(Store& store, Record r, Fd shared, const std::string& disk, char* con
     return WIFEXITED(result) ? WEXITSTATUS(result) : 128 + WTERMSIG(result);
 }
 
-int attach(char* const argv[], const Request* nested)
+namespace {
+Fd attachment(const Marker& m, struct stat& wanted)
 {
-    const auto m = marker();
     const auto dir = m.root / key("live", m.id);
     const auto path = dir / "token";
     fault("attach-before-open", m.root);
     Fd fd(open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     if (!fd) throw std::runtime_error("reservation token unavailable");
     fault("attach-before-lock", m.root);
-    struct stat wanted{}, actual{};
+    struct stat actual{};
     wanted.st_dev = m.device;
     wanted.st_ino = m.inode;
     if (flock(fd.value, LOCK_SH | LOCK_NB) || !token_inode(fd.value, wanted)
         || lstat(path.c_str(), &actual) || actual.st_dev != wanted.st_dev || actual.st_ino != wanted.st_ino)
         throw std::runtime_error("reservation retired or token mismatch");
-    const auto r = parse_record(read_file(dir / "record"));
-    if (r.id != m.id || r.nonce != m.nonce || r.boot != boot_id() || r.state != State::running
-        || r.gate != Gate::authorized || presence(r.guard) != Presence::alive || (r.deadline && now() >= r.deadline))
+    return fd;
+}
+
+bool authorized(const Record& r, std::string_view boot)
+{
+    return r.boot == boot && r.state == State::running && r.gate == Gate::authorized
+        && presence(r.guard) == Presence::alive && (!r.deadline || now() < r.deadline);
+}
+}
+
+int attach(char* const argv[])
+{
+    const auto m = marker();
+    struct stat wanted{};
+    auto fd = attachment(m, wanted);
+    const auto r = parse_record(read_file(m.root / key("live", m.id) / "record"));
+    if (r.id != m.id || r.nonce != m.nonce || !authorized(r, boot_id()))
         throw std::runtime_error("reservation is outside its authorized launch phase");
-    if (nested && ((nested->kind != Class::job && nested->kind != r.request.kind) || nested->cpu > r.request.cpu
-                   || nested->bytes > r.request.bytes
-                   || (nested->limit && (!r.deadline || nested->limit < r.deadline - now()))))
-        throw std::runtime_error("nested request requires a separate reservation");
     fault("attach-before-exec", m.root);
     if (!install_token(fd, wanted)) throw std::runtime_error("cannot inherit reservation token");
-    if (nested) std::cerr << "lsched: nested under " << r.id << '\n';
     execvp(argv[0], argv);
     return errno == ENOENT ? 127 : 126;
+}
+
+int run_nested(Record child, const std::string& disk, char* const argv[], bool strict)
+{
+    const auto m = marker();
+    struct stat wanted{};
+    auto pin = attachment(m, wanted);
+    if (fcntl(token_fd, F_GETFD) >= 0 && !token_inode(token_fd, wanted))
+        throw std::runtime_error("occupied reservation token descriptor");
+    Store store(m.root);
+    child.front = identity(getpid());
+    if (!child.front.pid) throw std::runtime_error("nested submitter identity unavailable");
+    child.coverage = coverage(store, argv, strict);
+    Fd shared;
+    {
+        const auto lease = store.lock();
+        auto parent = store.read("live", m.id);
+        if (parent.nonce != m.nonce || !authorized(parent, store.boot))
+            throw std::runtime_error("reservation is outside its authorized launch phase");
+        bool strict_ancestor = parent.coverage == Coverage::strict;
+        for (auto ancestor = parent; ancestor.parent;) {
+            const auto id = ancestor.id;
+            ancestor = store.read("live", ancestor.parent);
+            if (!authorized(ancestor, store.boot) || !std::ranges::binary_search(ancestor.children, id))
+                throw std::runtime_error("ancestor reservation is outside its authorized launch phase");
+            strict_ancestor |= ancestor.coverage == Coverage::strict;
+        }
+        if (strict_ancestor && child.coverage == Coverage::unknown) child.coverage = Coverage::strict;
+        if ((child.request.kind != Class::job && child.request.kind != parent.request.kind)
+            || (child.request.limit && (!parent.deadline || child.request.limit < parent.deadline - now())))
+            throw std::runtime_error("nested request requires a separate reservation");
+        child.request.kind = parent.request.kind;
+        child.request.limit = parent.request.limit;
+        if (!valid(store.config, child.request)) throw std::runtime_error("invalid nested declaration");
+        std::vector<Reservation> siblings;
+        const auto members = parent.children;
+        for (const auto id : members) {
+            auto sibling = store.read("live", id);
+            if (sibling.parent != parent.id || sibling.boot != parent.boot)
+                throw std::runtime_error("inconsistent nested membership");
+            if (sibling.state == State::released) {
+                auto ex = token(store.root / key("live", id) / "token", LOCK_EX);
+                if (!retire(store, sibling, ex, sibling.note))
+                    throw std::runtime_error("nested-closure-pending");
+                parent = store.read("live", parent.id);
+            } else {
+                siblings.push_back({id, sibling.request, sibling.state, {}});
+            }
+        }
+        const auto fit = nested_fit(parent.request, siblings, child.request);
+        if (fit == Reason::cpu) throw std::runtime_error("nested-envelope-cpu");
+        if (fit == Reason::memory) throw std::runtime_error("nested-envelope-memory");
+
+        child.id = store.allocate();
+        child.parent = parent.id;
+        child.state = State::prelaunch;
+        child.deadline = parent.deadline;
+        child.created = child.heartbeat = now();
+        child.boot = store.boot;
+        child.nonce = unique_nonce();
+        child.uid = geteuid();
+        child.note = "nested start gate sealed";
+        shared = store.stage(child.id, child, LOCK_SH);
+        parent.children.push_back(child.id);
+        ++parent.revision;
+        store.commit({update("live", parent), relocate("stage", "live", child.id),
+                      event(child, "NESTED", child.note)});
+    }
+    std::cerr << "lsched: nested under " << m.id << " id=" << child.id << '\n';
+    return launch(store, std::move(child), std::move(shared), disk, argv);
 }
 
 bool cancel(Store& store, Id id)

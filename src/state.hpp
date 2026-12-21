@@ -33,7 +33,8 @@ struct Identity {
 enum class Gate { sealed, authorized, closed };
 enum class Coverage { unknown, local, leaf, strict };
 struct Record {
-    Id id = 0;
+    Id id = 0, parent = 0;
+    std::vector<Id> children;
     State state = State::waiting;
     Gate gate = Gate::sealed;
     Coverage coverage = Coverage::unknown;
@@ -76,7 +77,7 @@ public:
     Config config;
     std::string boot;
 
-    Store();
+    explicit Store(const fs::path& deployment = {});
     Fd lock();
     void commit(const std::vector<Change>&);
     Id allocate();

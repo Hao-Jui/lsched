@@ -104,6 +104,50 @@ void lifecost()
     assert(legacy_lifecost_grants == 0);
 }
 
+void nested_trace(unsigned seed)
+{
+    std::mt19937 rng(seed);
+    struct Node { Id parent; Reservation reservation; };
+    std::vector<Node> nodes{{0, {1, {Class::job, 8 * gib, 12}, State::running, {}}}};
+    std::vector<unsigned> trace;
+    for (unsigned step = 0; step < 256; ++step) {
+        const auto index = rng() % nodes.size();
+        const unsigned op = rng() % 4;
+        const unsigned cpu = 1 + rng() % 13, units = 1 + rng() % 17;
+        trace.insert(trace.end(), {static_cast<unsigned>(index), op, cpu, units});
+        auto& owner = nodes[index].reservation;
+        std::vector<Reservation> siblings;
+        bool has_child = false;
+        unsigned used_cpu = 0;
+        std::uint64_t used_bytes = 0;
+        for (const auto& node : nodes) {
+            if (node.parent != owner.id) continue;
+            siblings.push_back(node.reservation);
+            if (node.reservation.state == State::released) continue;
+            has_child = true;
+            used_cpu += node.reservation.request.cpu;
+            used_bytes += node.reservation.request.bytes;
+        }
+        if (op == 0 && index && owner.state == State::running) owner.state = State::uncertain;
+        if (op == 1 && index && !has_child) owner.state = State::released;
+        if (op < 2 || owner.state != State::running) continue;
+        const Request q{Class::job, units * gib / 2, cpu};
+        const auto expected = used_cpu + q.cpu > owner.request.cpu ? Reason::cpu
+            : used_bytes + q.bytes > owner.request.bytes ? Reason::memory : Reason::ready;
+        const auto actual = nested_fit(owner.request, siblings, q);
+        std::ranges::reverse(siblings);
+        if (actual != expected || actual != nested_fit(owner.request, siblings, q)
+            || used_cpu > owner.request.cpu || used_bytes > owner.request.bytes) {
+            std::fprintf(stderr, "nested seed=%u trace (parent index, op, cpu, half GiB):", seed);
+            for (const auto value : trace) std::fprintf(stderr, " %u", value);
+            std::fputc('\n', stderr);
+            std::abort();
+        }
+        if (actual == Reason::ready)
+            nodes.push_back({owner.id, {nodes.size() + 1, q, State::running, {}}});
+    }
+}
+
 void run(unsigned seed)
 {
     std::mt19937 rng(seed);
@@ -221,6 +265,9 @@ int main()
     edges();
     ageing();
     lifecost();
-    for (unsigned seed = 0; seed < 256; ++seed) run(seed);
-    std::puts("core: 256 fixed seeds, focused EASY cases and LIFECOST regression passed");
+    for (unsigned seed = 0; seed < 256; ++seed) {
+        run(seed);
+        nested_trace(seed);
+    }
+    std::puts("core: 256 fixed seeds with nested traces, focused EASY cases and LIFECOST regression passed");
 }

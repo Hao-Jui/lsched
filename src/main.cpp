@@ -203,7 +203,7 @@ std::pair<bool, std::string> disk_gate(const fs::path& gate, const std::string& 
 int run(int argc, char** argv)
 {
     auto job = arguments(argc, argv);
-    if (getenv("LSCHED_RESERVATION")) return attach(job.argv, &job.record.request);
+    if (getenv("LSCHED_RESERVATION")) return run_nested(std::move(job.record), job.disk, job.argv, job.strict);
     Store store;
     if (!valid(store.config, job.record.request))
         bad("invalid declaration or missing time limit (timing and baseline require at most 15 minutes)");

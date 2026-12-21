@@ -31,9 +31,14 @@ GiB to the installed machine disk gate. Its default is 1 GiB.
 
 Use `lsched cancel ID` to signal your live supervisor. A nested `run`
 validates the current reservation and execs within it. Its declarations
-must fit the parent's envelope, including overlapping siblings. If a
-nested operation needs a separate booking or enforcement, put it outside
-that reservation. Launcher owners can opt into local MPI rank attachment
+must fit the immediate parent's CPU and memory envelope after charging
+its live direct children. A grandchild consumes its parent's share.
+A nested launch has a supervised token and record linked to the parent's
+record under the existing transaction lock. It takes no queue slot or
+machine charge of its own. Its share counts from staging through proven
+closure, including unresolved orphans. The parent cannot retire with an
+outstanding child. The live parent and its nested submitters must use the
+same scheduler version. Launcher owners can opt into local MPI rank attachment
 by exporting `LSCHED_RESERVATION` through the existing launcher and
 prefixing each original rank argv with absolute-path `lsched attach --`.
 

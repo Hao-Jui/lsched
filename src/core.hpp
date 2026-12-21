@@ -79,6 +79,7 @@ struct Totals {
 bool charged(State);
 bool valid(const Config&, const Request&);
 void add(Totals&, const Config&, const Request&);
+Reason nested_fit(const Request& parent, std::span<const Reservation> siblings, const Request& child);
 std::string_view name(Class);
 std::string_view name(State);
 std::string_view name(Reason);

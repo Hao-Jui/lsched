@@ -261,7 +261,7 @@ bool safe_label(std::string_view s)
 std::string serialize(const Record& r)
 {
     std::ostringstream out;
-    out << "1 " << r.id << ' ' << static_cast<int>(r.state) << ' ' << static_cast<int>(r.gate)
+    out << (r.parent || !r.children.empty() ? "2 " : "1 ") << r.id << ' ' << static_cast<int>(r.state) << ' ' << static_cast<int>(r.gate)
         << ' ' << static_cast<int>(r.request.kind) << ' ' << r.request.bytes << ' ' << r.request.cpu
         << ' ' << r.request.limit << ' ' << r.request.estimate << ' ' << static_cast<int>(r.coverage)
         << ' ' << r.uid << ' ' << r.created << ' ' << r.heartbeat << ' ' << r.ticket
@@ -272,6 +272,10 @@ std::string serialize(const Record& r)
     for (const auto& p : {r.front, r.guard, r.launcher}) identity(p);
     out << ' ' << r.roster.size();
     for (const auto& p : r.roster) identity(p);
+    if (r.parent || !r.children.empty()) {
+        out << ' ' << r.parent << ' ' << r.children.size();
+        for (const auto child : r.children) out << ' ' << child;
+    }
     return framed(out.str() + "\n");
 }
 
@@ -295,8 +299,22 @@ Record parse_record(const std::string& data)
     if (size > 65'536) throw std::runtime_error("invalid roster size");
     r.roster.resize(size);
     for (auto& p : r.roster) identity(p);
+    if (version == 2) {
+        in >> r.parent >> size;
+        if (!in || size > 12 || r.parent >= r.id) throw std::runtime_error("invalid nested membership");
+        r.children.resize(size);
+        Id previous = r.id;
+        for (auto& child : r.children) {
+            in >> child;
+            if (!in || child <= previous) throw std::runtime_error("invalid nested child");
+            previous = child;
+        }
+        if ((!r.parent && r.children.empty()) || state == static_cast<int>(State::waiting)
+            || (state == static_cast<int>(State::released) && !r.children.empty()))
+            throw std::runtime_error("inconsistent nested membership");
+    }
     end(in);
-    if (version != 1 || !r.id || state < 0 || state > static_cast<int>(State::released)
+    if ((version != 1 && version != 2) || !r.id || state < 0 || state > static_cast<int>(State::released)
         || gate < 0 || gate > static_cast<int>(Gate::closed) || kind < 0 || kind > 2
         || coverage < 0 || coverage > static_cast<int>(Coverage::strict)
         || r.uid != geteuid() || r.nonce.size() != 32 || !safe_label(r.nonce)
@@ -317,14 +335,16 @@ Record parse_record(const std::string& data)
     return r;
 }
 
-Store::Store() : boot(boot_id())
+Store::Store(const fs::path& deployment) : boot(boot_id())
 {
     const char* configured = std::getenv("LSCHED_ROOT");
     const char* home = std::getenv("HOME");
-    if ((!configured || !*configured) && (!home || !*home))
+    if (deployment.empty() && (!configured || !*configured) && (!home || !*home))
         throw std::runtime_error("set LSCHED_ROOT or HOME");
     if (boot.empty()) throw std::runtime_error("boot identity unavailable");
-    root = fs::absolute(configured && *configured ? fs::path(configured) : fs::path(home) / ".lsched");
+    root = deployment.empty()
+        ? fs::absolute(configured && *configured ? fs::path(configured) : fs::path(home) / ".lsched")
+        : deployment;
     directory(root);
     root = fs::canonical(root);
     const auto lease = lock();
