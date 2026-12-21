@@ -449,6 +449,7 @@ int launch(Store& store, Record r, Fd shared, const std::string& disk, char* con
     const auto guard = fork();
     if (guard < 0) return 1;
     if (!guard) {
+        if (setpgid(0, 0) < 0) _exit(1);
         try { _exit(supervise(store, r, std::move(shared), gate, ready, disk, argv)); }
         catch (const std::exception& e) {
             dprintf(STDERR_FILENO, "lsched guard: %s\n", e.what());

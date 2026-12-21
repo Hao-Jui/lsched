@@ -127,6 +127,7 @@ struct Fixture {
         const auto pid = fork();
         expect(pid >= 0, "fixture fork");
         if (!pid) {
+            if (env.contains("LSCHED_FIXTURE_GROUP") && setpgid(0, 0)) _exit(126);
             const auto fd = open(output.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
             if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0) _exit(126);
             close(fd);
@@ -1146,6 +1147,44 @@ void measured_cpu()
               << finish.substr(finish.find("declared_cpu="), finish.find(" visibility=") - finish.find("declared_cpu="))
               << '\n';
 }
+
+void guard_group()
+{
+    Fixture f;
+    const auto marker = f.root / "group-child";
+    const auto job = f.start({"run", "-J", "guard-group", "--mem", "128MiB",
+                              "--", self, "helper", marker.string(), "group-keep"},
+                             {{"LSCHED_FIXTURE_GROUP", "1"}});
+    f.from_queue(1, "guard");
+    const auto launcher = f.from_queue(1, "launcher");
+    until([&] { return !read(marker).empty(); }, "payload started before group kill");
+    f.known.push_back(process(std::stoi(read(marker))));
+    const auto front = f.children[job].process;
+    expect(same(front) && getpgid(front.pid) == front.pid && front.pid != getpgrp(),
+           "fixture submitter group is not isolated");
+    expect(kill(-front.pid, SIGKILL) == 0 && f.wait(job).first == 128 + SIGKILL,
+           "fixture submitter group survived SIGKILL");
+    expect(same(launcher), "payload exited with submitter group");
+    write(marker.string() + ".go", "go");
+    std::string view;
+    until([&] {
+        view = f.output({"queue", "--raw"});
+        return contains(view, "booked_cpu=0") || contains(view, "ORPHAN-");
+    }, "guard completion after group kill");
+    const auto history = f.output({"history"});
+    expect(contains(history, "\tFINISH\t1\tlocal\tguard-group\tjob\t1\t134217728\tnormal status=0")
+           && contains(history, "\tEND\t1\t") && contains(view, "booked_cpu=0")
+           && !contains(history, "\tORPHAN\t") && !same(launcher),
+           "submitter group kill prevented normal FINISH and release\n" + view);
+
+    const auto stopped = f.start(sleep_job("10", "direct-stop"));
+    f.from_queue(2, "launcher");
+    expect(signal_to(f.children[stopped].process, SIGTERM) && f.wait(stopped).first != 0
+           && contains(f.output({"history"}), "\tSTOP\t2\tlocal\tdirect-stop\tjob\t1\t134217728\tsignal")
+           && contains(f.output({"queue", "--raw"}), "booked_cpu=0"),
+           "direct TERM no longer reached the isolated guard");
+    std::cout << "guard group: submitter group killed, payload finished and released, direct TERM relayed\n";
+}
 }
 
 int main(int argc, char** argv)
@@ -1168,7 +1207,7 @@ int main(int argc, char** argv)
                      || std::string_view(argv[1]) == "peer-loop")) return actor(argc, argv);
     try {
         expect(argc == 2 || argc == 3 || (argc == 6 && std::string_view(argv[2]) == "--mpi"),
-               "usage: integration path/to/lsched-test [--clock|--cancel|--exclusive|--cpu|--mpi prterun rank interposer]");
+               "usage: integration path/to/lsched-test [--clock|--cancel|--exclusive|--cpu|--guard-group|--mpi prterun rank interposer]");
         binary = fs::absolute(argv[1]).string();
         self = fs::absolute(argv[0]).string();
         std::cout << std::unitbuf;
@@ -1183,6 +1222,7 @@ int main(int argc, char** argv)
             else if (test == "--cancel") cancel_waiting();
             else if (test == "--exclusive") explicit_exclusion();
             else if (test == "--cpu") measured_cpu();
+            else if (test == "--guard-group") guard_group();
             else throw std::runtime_error("unknown integration case");
             return 0;
         }
@@ -1190,6 +1230,7 @@ int main(int argc, char** argv)
         cancel_waiting();
         explicit_exclusion();
         measured_cpu();
+        guard_group();
         caps();
         classes();
         drain_lost();
