@@ -19,7 +19,7 @@ namespace lsched {
 namespace {
 constexpr std::string_view usage_text =
     "lsched run [-n N] [-c N] [--mem SIZE] [-t LIMIT] [--estimate TIME]\n"
-    "           [-p job|timing|baseline] [-J NAME] [--lane LABEL] [--disk GiB] [--strict-closure] -- program [args...]\n"
+    "           [-p job|timing|baseline] [--exclusive] [-J NAME] [--lane LABEL] [--disk GiB] [--strict-closure] -- program [args...]\n"
     "lsched queue [--raw] | history | cancel ID | reconcile ID --proof TEXT\n"
     "lsched attach -- program [args...]\n";
 
@@ -107,6 +107,7 @@ Run arguments(int argc, char** argv)
         std::string_view option(argv[i]);
         if (option == "--") { ++i; break; }
         if (option == "--strict-closure") { run.strict = true; continue; }
+        if (option == "--exclusive") { run.record.request.exclusive = true; continue; }
         if (!option.starts_with('-')) break;
         if (option == "--help" || option == "-h") {
             std::cout << usage_text;

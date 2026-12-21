@@ -379,7 +379,7 @@ void classes()
     auto timing1 = f.start(sleep_job("1.3", "timing-one", {"-p", "timing", "-t", "4s"}));
     f.from_queue(1, "launcher");
     auto timing2 = f.start(sleep_job(".1", "timing-two", {"-p", "timing", "-t", "4s"}));
-    until([&] { return contains(read(f.children[timing2].log), "timing-slots"); }, "timing slot");
+    until([&] { return contains(read(f.children[timing2].log), "exclusive"); }, "timing isolation");
     expect(f.wait(timing1).first == 0 && f.wait(timing2).first == 0, "timing execution");
     write(f.root / "priority.txt", "baseline local\n");
     auto baseline = f.start(sleep_job("3", "baseline", {"-p", "baseline", "-t", "2s"}));
@@ -387,7 +387,7 @@ void classes()
     const auto launch = f.from_queue(3, "launcher");
     expect(signal_to(guard, SIGKILL), "kill baseline supervisor");
     auto later = f.start(sleep_job(".1", "after-baseline"));
-    until([&] { return contains(read(f.children[later].log), "baseline-exclusive"); }, "baseline exclusion");
+    until([&] { return contains(read(f.children[later].log), "exclusive"); }, "baseline exclusion");
     expect(f.wait(baseline).first != 0, "orphan baseline front status");
     until([&] { return !same(launch); }, "orphan baseline original sleep end");
     const auto q = f.output({"queue", "--raw"});
@@ -641,29 +641,49 @@ void lifecost()
         Fixture f;
         if (scenario == 0) write(f.root / "priority.txt", "LIFECOST\nFACEMASK\nFORCESHADOW\nGEOMSELECT\n");
         if (scenario == 2) write(f.root / "priority.txt", "FACEMASK\nFORCESHADOW\nGEOMSELECT\nLIFECOST\n");
-        const auto ordinary = f.start(sleep_job("30", "cpu-filler", {"-c", "11"}));
-        f.from_queue(1, "launcher");
         const auto incumbent = f.start(sleep_job("1.5", "timing-incumbent", {"-p", "timing", "-t", "1m"}));
-        f.from_queue(2, "launcher");
+        f.from_queue(1, "launcher");
         const auto protected_job = f.start(sleep_job(".05", "protected-block",
                             {"--lane", "LIFECOST", "-p", "timing", "-t", "10m", "--mem", "3.5GiB"}));
-        until([&] { return contains(read(f.children[protected_job].log), "HOLD 3 cpu"); }, "LIFECOST queued");
+        until([&] { return contains(read(f.children[protected_job].log), "HOLD 2 exclusive"); }, "LIFECOST queued");
         std::vector<std::size_t> peers;
         for (const std::string lane : {"FACEMASK", "FORCESHADOW", "GEOMSELECT"})
             peers.push_back(f.start({"peer-loop", binary, lane}, {}, self));
         expect(f.wait(incumbent).first == 0 && f.wait(protected_job).first == 0, "LIFECOST did not start");
         for (const auto peer : peers) expect(f.wait(peer).first == 0, "competitor failed");
-        f.output({"cancel", "1"});
-        f.wait(ordinary);
         const auto history = f.output({"history"});
-        const auto grant = history.find("\tADMIT\t3\tLIFECOST\t");
+        const auto grant = history.find("\tADMIT\t2\tLIFECOST\t");
         expect(grant != history.npos, "protected booking missing");
         const auto prior = history.substr(0, grant);
-        const auto bypass = occurrences(prior, "\tADMIT\t") - 2;
+        const auto bypass = occurrences(prior, "\tADMIT\t") - 1;
         expect(scenario == 2 ? bypass <= 4 : bypass == 0, "LIFECOST priority or ageing failed");
-        expect(contains(history, "WAIT\tLIFECOST\tcpu\t"), "LIFECOST hold interval missing from history");
+        expect(contains(history, "WAIT\tLIFECOST\texclusive\t"), "LIFECOST hold interval missing from history");
     }
-    std::cout << "I8 LIFECOST three resubmitting lanes, 11 declared CPUs, first-slot priority and bounded ageing\n";
+    std::cout << "I8 LIFECOST three resubmitting timing lanes, first-slot priority and bounded ageing\n";
+}
+
+void explicit_exclusion()
+{
+    Fixture f;
+    write(f.root / "priority.txt", "high\nlow\n");
+    const auto blocker = f.start(sleep_job("4", "fills-machine", {"-c", "12"}));
+    f.from_queue(1, "launcher");
+    const auto solo = f.start(sleep_job("1.5", "solo", {"--exclusive", "--lane", "low"}));
+    until([&] { return !read(f.children[solo].log).empty(); }, "exclusive submission");
+    expect(contains(read(f.children[solo].log), "HOLD 2"), "explicit exclusive request was not queued");
+    const auto high = f.start(sleep_job("1.1", "priority-first", {"--lane", "high"}));
+    until([&] { return contains(read(f.children[high].log), "HOLD 3"); }, "high priority job waits");
+    f.from_queue(3, "launcher");
+    expect(contains(f.output({"queue", "--raw"}), "2 WAITING"), "exclusivity overrode dispatch priority");
+    f.from_queue(2, "launcher");
+    const auto later = f.start(sleep_job(".1", "after-exclusive", {"--lane", "high"}));
+    until([&] { return contains(read(f.children[later].log), "HOLD 4 exclusive"); }, "peer waits behind exclusive job");
+    const auto q = f.output({"queue", "--raw"});
+    expect(contains(q, "booked_cpu=1 booked_GiB=0.125 jobs=1") && contains(q, "4 WAITING"),
+           "waiting peer held resources or exclusive job accounting was inflated");
+    expect(f.wait(blocker).first == 0 && f.wait(high).first == 0 && f.wait(solo).first == 0
+           && f.wait(later).first == 0, "exclusive sequence failed");
+    std::cout << "explicit exclusive: dispatch priority first, waiting uncharged, exclusive job alone\n";
 }
 
 void lifecycle()
@@ -1092,7 +1112,7 @@ int main(int argc, char** argv)
                      || std::string_view(argv[1]) == "peer-loop")) return actor(argc, argv);
     try {
         expect(argc == 2 || argc == 3 || (argc == 6 && std::string_view(argv[2]) == "--mpi"),
-               "usage: integration path/to/lsched-test [--clock|--cancel|--mpi prterun rank interposer]");
+               "usage: integration path/to/lsched-test [--clock|--cancel|--exclusive|--mpi prterun rank interposer]");
         binary = fs::absolute(argv[1]).string();
         self = fs::absolute(argv[0]).string();
         std::cout << std::unitbuf;
@@ -1105,11 +1125,13 @@ int main(int argc, char** argv)
             const auto test = std::string_view(argv[2]);
             if (test == "--clock") execution_clock();
             else if (test == "--cancel") cancel_waiting();
+            else if (test == "--exclusive") explicit_exclusion();
             else throw std::runtime_error("unknown integration case");
             return 0;
         }
         execution_clock();
         cancel_waiting();
+        explicit_exclusion();
         caps();
         classes();
         drain_lost();

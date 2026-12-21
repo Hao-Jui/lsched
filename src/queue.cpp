@@ -115,7 +115,8 @@ bool matches(const Record& a, const Record& b)
     const auto& y = b.request;
     return a.lane == b.lane && a.label == b.label && a.command == b.command
         && x.kind == y.kind && x.bytes == y.bytes && x.cpu == y.cpu
-        && x.limit == y.limit && x.estimate == y.estimate && a.coverage == b.coverage;
+        && x.limit == y.limit && x.estimate == y.estimate && is_exclusive(x) == is_exclusive(y)
+        && a.coverage == b.coverage;
 }
 
 std::optional<Drain> prior(const Store& store)
@@ -326,6 +327,8 @@ Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, boo
     auto reservation = *self;
     reservation.state = State::prelaunch;
     reservation.deadline = reservation.request.limit ? time + reservation.request.limit : 0;
+    if (is_exclusive(reservation.request) && reservation.request.kind != Class::baseline)
+        reservation.wire_cpu = store.config.cpu;
     reservation.note = "start gate sealed";
     ++reservation.revision;
     auto fd = store.stage(id, reservation, LOCK_SH);
@@ -358,6 +361,7 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
         std::vector<std::vector<std::string>> rows{{"   ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "TIME", "LIMIT", "NOTE"}};
         for (const auto& r : records) {
             std::string note = r.parent ? "nested in " + std::to_string(r.parent) : "";
+            if (!r.parent && is_exclusive(r.request)) note = "exclusive";
             if (r.state != State::running && r.state != State::prelaunch)
                 note += (note.empty() ? "" : "; ") + r.note;
             rows.push_back({std::to_string(r.id), std::string(name(r.state)), std::string(name(r.request.kind)), r.lane,
@@ -377,9 +381,12 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
                             r.boot == store.boot ? duration((r.ticket ? r.ticket : t) - r.created) : "-", r.hold});
         }
         if (rows.size() > 1) { out << "\nQueued:\n"; table(out, rows, {0, 5, 6, 7, 8, 9}); }
-        if (const auto d = prior(store))
-            out << "\nDraining for job " << d->head << ", projected to start "
-                << (d->start > t ? "in " + duration(d->start - t) : std::string("now")) << ".\n";
+        if (const auto d = prior(store)) {
+            out << "\nDraining for job " << d->head;
+            if (d->start == Drain::unknown_start) out << ", waiting for running jobs to finish";
+            else out << ", projected to start " << (d->start > t ? "in " + duration(d->start - t) : "now");
+            out << ".\n";
+        }
         Totals used;
         for (const auto& r : records)
             if (!r.parent && charged(r.state)) add(used, store.config, r.request);
@@ -396,6 +403,7 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
         out << r.id << ' ' << code << ' ' << name(r.request.kind) << " lane=" << r.lane
             << " name=" << r.label << " cpu=" << r.request.cpu << " GiB="
             << static_cast<double>(r.request.bytes) / gib;
+        if (!r.parent && is_exclusive(r.request)) out << " exclusive=1";
     };
     for (const auto& r : records) {
         line(r, name(r.state));

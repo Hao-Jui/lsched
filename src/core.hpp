@@ -14,8 +14,8 @@ constexpr std::uint64_t gib = 1ULL << 30;
 enum class Class { job, timing, baseline };
 enum class State { waiting, prelaunch, running, accounted, uncertain, released };
 enum class Reason {
-    ready, missing, invalid, retry, disk, pressure, corrupt, unauthorized, baseline,
-    cpu, memory, large, timing, priority, drain
+    ready, missing, invalid, retry, disk, pressure, corrupt, unauthorized, exclusive,
+    cpu, memory, large, priority, drain
 };
 
 struct Request {
@@ -25,6 +25,7 @@ struct Request {
     Tick limit = 0;
     Tick estimate = 0;
     bool enforceable = false;
+    bool exclusive = false;
 };
 struct Config {
     std::uint64_t bytes = 16 * gib;
@@ -56,6 +57,7 @@ struct Observations {
     bool store_ok;
 };
 struct Drain {
+    static constexpr Tick unknown_start = INT64_MAX;
     Id head;
     Tick start;
     bool operator==(const Drain&) const = default;
@@ -73,10 +75,12 @@ struct Totals {
     unsigned large = 0;
     unsigned timing = 0;
     unsigned baseline = 0;
+    unsigned exclusive = 0;
     unsigned jobs = 0;
 };
 
 bool charged(State);
+bool is_exclusive(const Request&);
 bool valid(const Config&, const Request&);
 void add(Totals&, const Config&, const Request&);
 Reason nested_fit(const Request& parent, std::span<const Reservation> siblings, const Request& child);

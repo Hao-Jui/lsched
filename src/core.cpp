@@ -11,6 +11,11 @@ bool charged(State state)
     return state != State::waiting && state != State::released;
 }
 
+bool is_exclusive(const Request& q)
+{
+    return q.exclusive || q.kind == Class::timing || q.kind == Class::baseline;
+}
+
 bool valid(const Config& cfg, const Request& q)
 {
     return (q.kind == Class::job || q.kind == Class::timing || q.kind == Class::baseline)
@@ -26,6 +31,7 @@ void add(Totals& t, const Config& cfg, const Request& q)
     t.large += q.bytes >= cfg.large;
     t.timing += q.kind == Class::timing;
     t.baseline += q.kind == Class::baseline;
+    t.exclusive += is_exclusive(q);
     ++t.jobs;
 }
 
@@ -75,11 +81,10 @@ std::string_view name(Reason value)
     case Reason::pressure: return "memory-pressure";
     case Reason::corrupt: return "corrupt-state";
     case Reason::unauthorized: return "baseline-authorization";
-    case Reason::baseline: return "baseline-exclusive";
+    case Reason::exclusive: return "exclusive";
     case Reason::cpu: return "cpu";
     case Reason::memory: return "GiB";
     case Reason::large: return "two-jobs-at-least-6GiB";
-    case Reason::timing: return "timing-slots";
     case Reason::priority: return "priority";
     case Reason::drain: return "drain";
     }
@@ -89,11 +94,10 @@ std::string_view name(Reason value)
 namespace {
 Reason fits(const Config& cfg, const Totals& t, const Request& q)
 {
-    if (t.baseline || (q.kind == Class::baseline && t.jobs)) return Reason::baseline;
+    if (t.exclusive || (is_exclusive(q) && t.jobs)) return Reason::exclusive;
     if (t.cpu > cfg.cpu - q.cpu) return Reason::cpu;
     if (t.bytes > cfg.bytes - q.bytes) return Reason::memory;
     if (t.large && q.bytes >= cfg.large) return Reason::large;
-    if (q.kind == Class::timing && t.timing >= cfg.timing) return Reason::timing;
     return Reason::ready;
 }
 
@@ -117,6 +121,7 @@ std::optional<Tick> projected(const Config& cfg, Totals totals,
             totals.large -= r.bytes >= cfg.large;
             totals.timing -= r.kind == Class::timing;
             totals.baseline -= r.kind == Class::baseline;
+            totals.exclusive -= is_exclusive(r);
             --totals.jobs;
         } while (i < deadlines.size() && deadlines[i]->enforceable_end == end);
         if (fits(cfg, totals, q) == Reason::ready) return end;
@@ -133,12 +138,15 @@ Decision decide(const Config& cfg, std::span<const Reservation> reservations,
     if (!obs.store_ok) return hold(Reason::corrupt);
     Totals totals;
     std::vector<const Reservation*> deadlines;
+    bool can_drain = true;
     for (const auto& r : reservations) {
         if (!charged(r.state)) continue;
         if (!valid(cfg, r.request)) return hold(Reason::corrupt);
         add(totals, cfg, r.request);
         if (r.state == State::running && r.enforceable_end > obs.now)
             deadlines.push_back(&r);
+        else if (r.state != State::prelaunch && (r.state != State::running
+                 || (r.request.enforceable && r.request.limit))) can_drain = false;
     }
     if (totals.bytes > cfg.bytes || totals.cpu > cfg.cpu || totals.large > 1
         || totals.timing > cfg.timing || (totals.baseline && totals.jobs != 1))
@@ -156,7 +164,10 @@ Decision decide(const Config& cfg, std::span<const Reservation> reservations,
         if (!w.eligible || !valid(cfg, w.request)
             || (w.request.kind == Class::baseline && !w.baseline_grant)
             || !mature(cfg, w) || (head && head->id < w.id)) continue;
-        const auto time = projected(cfg, totals, deadlines, w.request, obs.now);
+        auto time = projected(cfg, totals, deadlines, w.request, obs.now);
+        // A mature exclusive waiter can drain jobs without provable end times.
+        // With no projection, no backfill can prove that it will finish in time.
+        if (!time && is_exclusive(w.request) && can_drain) time = Drain::unknown_start;
         if (!time) continue;
         if (previous && previous->head == w.id && *time != obs.now
             && (*time > previous->start || previous->start <= obs.now)) continue;
@@ -179,7 +190,7 @@ Decision decide(const Config& cfg, std::span<const Reservation> reservations,
         if (!w.eligible || !valid(cfg, w.request)
             || (w.request.kind == Class::baseline && !w.baseline_grant)
             || fits(cfg, totals, w.request) != Reason::ready) continue;
-        if (head && (w.id <= head->id || !w.request.enforceable
+        if (head && (start == Drain::unknown_start || w.id <= head->id || !w.request.enforceable
                      || !w.request.limit || start - obs.now <= cfg.teardown
                      || w.request.limit >= start - obs.now - cfg.teardown)) continue;
         if (!chosen || std::tie(w.rank, w.id) < std::tie(chosen->rank, chosen->id)) chosen = &w;

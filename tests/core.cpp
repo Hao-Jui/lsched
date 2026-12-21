@@ -67,14 +67,30 @@ void ageing()
     }
 }
 
+void timing_isolation()
+{
+    const Request timing{Class::timing, gib, 1, 60 * second};
+    const Request small{Class::job, gib, 1};
+    std::vector<Waiter> wait{{2, timing, 1, 0, true, false}, {3, small, 0, 0, true, false}};
+    assert(decide(defaults, {}, wait, 3, kernel).action == Decision::grant);
+    const std::vector<Reservation> incumbent{{1, small, State::running, {}}};
+    assert(decide(defaults, incumbent, wait, 2, kernel).action != Decision::grant);
+    for (unsigned bypasses = 0; bypasses < defaults.timing_age; ++bypasses) {
+        assert(decide(defaults, incumbent, wait, 3, kernel).action == Decision::grant);
+        ++wait.front().age;
+    }
+    assert(decide(defaults, incumbent, wait, 3, kernel).action == Decision::drain_armed);
+    assert(decide(defaults, {}, wait, 2, kernel).action == Decision::grant);
+    const std::vector<Reservation> measuring{{2, timing, State::running, {}}};
+    assert(decide(defaults, measuring, wait, 3, kernel).action != Decision::grant);
+}
+
 void lifecost()
 {
-    const Request ordinary{Class::job, gib, 11};
     const Request long_block{Class::timing, 7 * gib / 2, 1, 600 * second, 0, true};
     const Request short_block{Class::timing, gib, 1, 60 * second, 0, true};
-    const std::vector<Reservation> base{{1, ordinary, State::running, {}}};
-    auto occupied = base;
-    occupied.push_back({2, short_block, State::running, 60 * second});
+    const std::vector<Reservation> base;
+    const std::vector<Reservation> occupied{{2, short_block, State::running, 60 * second}};
     for (unsigned scenario = 0; scenario < 3; ++scenario) {
         std::vector<Waiter> wait{{3, long_block, scenario == 2 ? 4U : 0U, 0, true, false}};
         for (unsigned lane = 0; lane < 3; ++lane)
@@ -185,6 +201,7 @@ void run(unsigned seed)
                       static_cast<unsigned>(1 + pick(13))};
             q.limit = kind == Class::job && pick(2) ? 0 : (1 + pick(15)) * 60 * second;
             q.enforceable = pick(5) != 0;
+            q.exclusive = pick(7) == 0;
             id += 1 + pick(4);
             wait.push_back({id, q, static_cast<unsigned>(pick(lanes)), 0, true, pick(2) == 0});
         } else if (op == 5 && !live.empty()) {
@@ -216,6 +233,7 @@ void run(unsigned seed)
         if (d.action != Decision::grant) continue;
         check(obs.store_ok && obs.pressure_normal && obs.disk_ok && who.eligible && valid(cfg, who.request));
         check(who.request.kind != Class::baseline || (who.baseline_grant && live.empty()));
+        check(!is_exclusive(who.request) || live.empty());
         const auto end = who.request.limit && who.request.enforceable
             ? std::optional(now + who.request.limit + cfg.teardown) : std::nullopt;
         if (drain) check(end && *end < drain->start);
@@ -228,7 +246,7 @@ void run(unsigned seed)
         Totals t;
         for (const auto& r : live) if (charged(r.state)) add(t, cfg, r.request);
         check(t.bytes <= cfg.bytes && t.cpu <= cfg.cpu && t.large <= 1 && t.timing <= cfg.timing);
-        check(!t.baseline || t.jobs == 1);
+        check(!t.exclusive || t.jobs == 1);
         wait.erase(wait.begin());
         for (auto& w : wait) if (w.eligible && w.age < 30) ++w.age;
     }
@@ -262,6 +280,7 @@ void run(unsigned seed)
 
 int main()
 {
+    timing_isolation();
     edges();
     ageing();
     lifecost();

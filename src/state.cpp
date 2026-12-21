@@ -260,14 +260,19 @@ bool safe_label(std::string_view s)
 
 std::string serialize(const Record& r)
 {
+    // Old readers preserve the opaque command string. For an admitted
+    // exclusive job they see a full CPU reservation and cannot admit peers.
+    const auto command = r.wire_cpu || r.request.exclusive
+        ? "@exclusive " + std::to_string(r.request.cpu) + " " + r.command : r.command;
     std::ostringstream out;
     out << (r.parent || !r.children.empty() ? "2 " : "1 ") << r.id << ' ' << static_cast<int>(r.state) << ' ' << static_cast<int>(r.gate)
-        << ' ' << static_cast<int>(r.request.kind) << ' ' << r.request.bytes << ' ' << r.request.cpu
+        << ' ' << static_cast<int>(r.request.kind) << ' ' << r.request.bytes << ' ' << (r.wire_cpu ? r.wire_cpu : r.request.cpu)
         << ' ' << r.request.limit << ' ' << r.request.estimate << ' ' << static_cast<int>(r.coverage)
         << ' ' << r.uid << ' ' << r.created << ' ' << r.heartbeat << ' ' << r.ticket
         << ' ' << r.deadline << ' ' << r.age << ' ' << r.revision << ' ' << r.eligible;
-    for (const auto* value : {&r.nonce, &r.boot, &r.lane, &r.label, &r.command, &r.note, &r.hold})
-        out << ' ' << std::quoted(*value);
+    out << ' ' << std::quoted(r.nonce) << ' ' << std::quoted(r.boot) << ' ' << std::quoted(r.lane)
+        << ' ' << std::quoted(r.label) << ' ' << std::quoted(command)
+        << ' ' << std::quoted(r.note) << ' ' << std::quoted(r.hold);
     const auto identity = [&](const Identity& p) { out << ' ' << p.pid << ' ' << p.sec << ' ' << p.usec; };
     for (const auto& p : {r.front, r.guard, r.launcher}) identity(p);
     out << ' ' << r.roster.size();
@@ -289,6 +294,16 @@ Record parse_record(const std::string& data)
        >> r.created >> r.heartbeat >> r.ticket >> r.deadline >> r.age >> r.revision >> r.eligible;
     for (auto* value : {&r.nonce, &r.boot, &r.lane, &r.label, &r.command, &r.note, &r.hold})
         in >> std::quoted(*value);
+    if (r.command.starts_with("@exclusive ")) {
+        const auto delimiter = r.command.find(' ', 11);
+        if (delimiter == std::string::npos) throw std::runtime_error("invalid exclusive request");
+        const auto declared = number(std::string_view(r.command).substr(11, delimiter - 11));
+        if (declared > r.request.cpu) throw std::runtime_error("invalid exclusive CPU declaration");
+        if (declared != r.request.cpu) r.wire_cpu = r.request.cpu;
+        r.request.cpu = static_cast<unsigned>(declared);
+        r.request.exclusive = true;
+        r.command.erase(0, delimiter + 1);
+    }
     const auto identity = [&](Identity& p) {
         in >> p.pid >> p.sec >> p.usec;
         if (p.pid < 0 || p.usec >= 1'000'000) throw std::runtime_error("invalid process identity");

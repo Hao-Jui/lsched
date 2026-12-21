@@ -320,12 +320,13 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, const 
     memory << std::fixed << std::setprecision(16) << static_cast<double>(r.request.bytes) / gib;
     const auto deadline_epoch = std::chrono::ceil<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch() + std::chrono::nanoseconds(r.deadline - now()));
-    const std::array<std::pair<const char*, std::string>, 8> environment{{
+    const std::array<std::pair<const char*, std::string>, 9> environment{{
         {marker_key.data(), marker(store, r, inode)},
         {"LSCHED_DEPLOYMENT_ROOT", store.root.string()},
         {"LSCHED_LANE", r.lane},
         {"LSCHED_LABEL", r.label},
         {"LSCHED_CLASS", std::string(name(r.request.kind))},
+        {"LSCHED_EXCLUSIVE", is_exclusive(r.request) ? "1" : "0"},
         {"LSCHED_CPU", std::to_string(r.request.cpu)},
         {"LSCHED_MEM_GIB", memory.str()},
         {"LSCHED_DEADLINE_EPOCH", r.deadline ? std::to_string(deadline_epoch.count()) : ""}
@@ -538,6 +539,7 @@ int run_nested(Record child, const std::string& disk, char* const argv[], bool s
         }
         if (strict_ancestor && child.coverage == Coverage::unknown) child.coverage = Coverage::strict;
         if ((child.request.kind != Class::job && child.request.kind != parent.request.kind)
+            || (child.request.exclusive && !is_exclusive(parent.request))
             || (child.request.limit && (!parent.deadline || child.request.limit < parent.deadline - now())))
             throw std::runtime_error("nested request requires a separate reservation");
         child.request.kind = parent.request.kind;

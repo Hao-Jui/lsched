@@ -39,6 +39,7 @@ struct Record {
     Gate gate = Gate::sealed;
     Coverage coverage = Coverage::unknown;
     Request request;
+    unsigned wire_cpu = 0;
     uid_t uid = 0;
     std::string nonce, boot, lane, label, command, note, hold;
     Tick created = 0, heartbeat = 0, ticket = 0, deadline = 0;
