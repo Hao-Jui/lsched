@@ -606,8 +606,15 @@ bool reconcile(Store& store, Id id, std::string_view proof)
         if (fstat(exclusive.value, &inode)) return false;
         std::map<pid_t, Identity> roster;
         for (const auto& p : r.roster) roster.emplace(p.pid, p);
-        const auto scan = discover(r.launcher, inode, roster);
-        if (!scan.complete || scan.session_live || !scan.owned.empty()) return false;
+        for (int attempt = 0; ; ++attempt) {
+            const auto scan = discover(r.launcher, inode, roster);
+            if (scan.session_live || !scan.owned.empty()) return false;
+            if (scan.complete) break;
+            if (attempt == 2) return false;
+            // Process-table and session observations can disagree transiently.
+            // Keep the token exclusive and require a fresh complete scan.
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
     }
     const auto lease = store.lock();
     const auto current = store.read("live", id);

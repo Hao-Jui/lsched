@@ -153,7 +153,10 @@ Scan discover(Identity launcher, const struct stat& inode, const std::map<pid_t,
     }
     if (count <= 0 || count >= static_cast<int>(all.size())) scan.complete = false;
 #ifdef LSCHED_TESTING
-    if (std::getenv("LSCHED_TEST_HIDE_PROCESSES")) scan.complete = false;
+    if (const auto* hide = std::getenv("LSCHED_TEST_HIDE_PROCESSES")) {
+        scan.complete = false;
+        if (std::string_view(hide) == "once") unsetenv("LSCHED_TEST_HIDE_PROCESSES");
+    }
 #endif
     std::vector<proc_bsdinfo> candidates;
     std::map<pid_t, Identity> tree;

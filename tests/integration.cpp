@@ -792,7 +792,13 @@ void teardown()
         Fixture f;
         const auto job = f.cmd(sleep_job(".05", "no-visibility"), {{"LSCHED_TEST_HIDE_PROCESSES", "1"}});
         expect(job.first == 0 && contains(f.output({"queue", "--raw"}), "ORPHAN-UNCERTAIN"), "incomplete visibility released charge");
-        f.output({"reconcile", "1", "--proof", "fixture observed local leaf exit through waitpid"});
+        const Args attest{"reconcile", "1", "--proof", "fixture observed local leaf exit through waitpid"};
+        expect(f.cmd(attest, {{"LSCHED_TEST_HIDE_PROCESSES", "1"}}).first != 0
+               && contains(f.output({"queue", "--raw"}), "booked_cpu=1"),
+               "reconcile released through persistent incomplete visibility");
+        f.output(attest, {{"LSCHED_TEST_HIDE_PROCESSES", "once"}});
+        expect(contains(f.output({"queue", "--raw"}), "booked_cpu=0"),
+               "reconcile did not release after a fresh complete census");
     }
     {
         Fixture f;
