@@ -2,6 +2,7 @@
 #include "accounting.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -13,6 +14,42 @@ namespace {
 constexpr Tick stale = 60 * second;
 constexpr Tick lifetime = 3600 * second;
 constexpr auto unlisted = std::numeric_limits<unsigned>::max();
+
+std::string memory(std::uint64_t bytes)
+{
+    char text[32];
+    if (bytes < gib) std::snprintf(text, sizeof text, "%lluM", static_cast<unsigned long long>(bytes >> 20));
+    else std::snprintf(text, sizeof text, "%.1fG", static_cast<double>(bytes) / gib);
+    return text;
+}
+
+std::string duration(Tick t)
+{
+    const auto s = t / second;
+    char text[32];
+    if (s >= 3600) std::snprintf(text, sizeof text, "%lld:%02lld:%02lld", static_cast<long long>(s / 3600),
+                                 static_cast<long long>(s / 60 % 60), static_cast<long long>(s % 60));
+    else std::snprintf(text, sizeof text, "%lld:%02lld", static_cast<long long>(s / 60), static_cast<long long>(s % 60));
+    return text;
+}
+
+// Left-aligned text columns, right-aligned numeric ones; the last column is never padded.
+void table(std::ostream& out, const std::vector<std::vector<std::string>>& rows, const std::set<std::size_t>& right)
+{
+    std::vector<std::size_t> width(rows.front().size());
+    for (const auto& row : rows)
+        for (std::size_t c = 0; c < row.size(); ++c) width[c] = std::max(width[c], row[c].size());
+    for (const auto& row : rows) {
+        std::string line;
+        for (std::size_t c = 0; c < row.size(); ++c) {
+            const auto pad = std::string(width[c] - row[c].size(), ' ');
+            if (c + 1 == row.size()) line += right.count(c) ? pad + row[c] : row[c];
+            else line += (right.count(c) ? pad + row[c] : row[c] + pad) + "  ";
+        }
+        while (!line.empty() && line.back() == ' ') line.pop_back();
+        out << line << '\n';
+    }
+}
 
 struct Priority {
     std::map<std::string, unsigned> ranks;
@@ -291,13 +328,51 @@ Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, boo
     return {decision, reservation, std::move(fd)};
 }
 
-void queue_report(Store& store, const HealthMap& health, std::ostream& out)
+void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool raw)
 {
     const auto lease = store.lock();
     const auto priority = priorities(store);
     bool good = true;
     auto records = live(store, good);
     recover(store, health, records);
+    if (!raw) {
+        const auto t = now();
+        std::vector<std::vector<std::string>> rows{{"ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "TIME", "LIMIT", "NOTE"}};
+        for (const auto& r : records) {
+            std::string note = r.parent ? "nested in " + std::to_string(r.parent) : "";
+            if (r.state != State::running && r.state != State::prelaunch)
+                note += (note.empty() ? "" : "; ") + r.note;
+            rows.push_back({std::to_string(r.id), std::string(name(r.state)), std::string(name(r.request.kind)), r.lane,
+                            r.label, std::to_string(r.request.cpu), memory(r.request.bytes),
+                            r.boot == store.boot ? duration(t - r.created) : "-",
+                            r.request.limit ? duration(r.request.limit) : "-", note});
+        }
+        if (rows.size() > 1) table(out, rows, {0, 5, 6, 7, 8});
+        else out << "No live jobs.\n";
+        if (!good) out << "State is corrupt: some live records are unreadable (run `lsched queue --raw`). New admissions are held.\n";
+        rows = {{"ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "PRIORITY", "AGE", "WAITING FOR"}};
+        for (const auto& r : waiters(store, t)) {
+            const auto rank = priority.rank(r.lane);
+            rows.push_back({std::to_string(r.id), r.ticket ? "TICKET" : "WAITING", std::string(name(r.request.kind)), r.lane,
+                            r.label, std::to_string(r.request.cpu), memory(r.request.bytes),
+                            rank == unlisted ? "-" : std::to_string(rank), std::to_string(r.age), r.hold});
+        }
+        if (rows.size() > 1) { out << "\nQueued:\n"; table(out, rows, {0, 5, 6, 7, 8}); }
+        if (const auto d = prior(store))
+            out << "\nDraining for job " << d->head << ", projected to start "
+                << (d->start > t ? "in " + duration(d->start - t) : std::string("now")) << ".\n";
+        Totals used;
+        for (const auto& r : records)
+            if (!r.parent && charged(r.state)) add(used, store.config, r.request);
+        char mem_used[64];
+        std::snprintf(mem_used, sizeof mem_used, "%.1f of %.1f GiB", static_cast<double>(used.bytes) / gib,
+                      static_cast<double>(store.config.bytes) / gib);
+        out << "\nIn use: " << used.cpu << " of " << store.config.cpu << " CPUs, " << mem_used << ", " << used.jobs
+            << (used.jobs == 1 ? " job" : " jobs") << ", timing " << used.timing << " of " << store.config.timing;
+        if (used.baseline) out << ", baseline " << used.baseline;
+        out << ".\n";
+        return;
+    }
     const auto line = [&](const Record& r, std::string_view code) {
         out << r.id << ' ' << code << ' ' << name(r.request.kind) << " lane=" << r.lane
             << " name=" << r.label << " cpu=" << r.request.cpu << " GiB="

@@ -99,7 +99,7 @@ rmdir "$lock"
 wait_text "$root/terminated" PAYLOAD
 active terminated
 [[ -s $lock/owner ]]
-id=$("$bin" queue | awk '/ RUNNING / && /name=terminated / {print $1}')
+id=$("$bin" queue --raw | awk '/ RUNNING / && /name=terminated / {print $1}')
 "$bin" cancel "$id"
 finish $job 143
 released terminated
@@ -122,5 +122,5 @@ finish $second 0
 released timing-a
 released timing-b
 [[ ! -e $lock ]]
-"$bin" queue | grep -F 'booked_cpu=0'
+"$bin" queue --raw | grep -F 'booked_cpu=0'
 print 'two bridge timing jobs: serialized, both released'

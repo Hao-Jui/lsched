@@ -34,7 +34,9 @@ lsched run --lane "$L" -J suite-01 -n 1 -c 2 --mem 5GiB --disk 1 -t 8m -- \
     ctest --test-dir "$1" -j 2 --output-on-failure' suite "$B"
 ```
 
-`lsched queue` shows waiters, scheduler hold reasons, active IDs and total
-charges. A bridge waiting for legacy capacity shows as active and prints
+`lsched queue` prints a table of live jobs (state, class, lane, name, CPUs,
+memory, elapsed time, limit), queued waiters with what they wait for, and the
+machine totals against the caps. Scripts parse `lsched queue --raw`, one
+`key=value` line per job and a final totals line. A bridge waiting for legacy capacity shows as active and prints
 its HOLD reason to the lane's log. For ORPHAN, inspect `lsched history`
 and ask the dispatcher to reconcile after verifying the whole workload ended.

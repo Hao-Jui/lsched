@@ -83,7 +83,8 @@ release limits for drain and backfill projections. An interrupted launch
 under a local declaration may still need reconciliation.
 
 A lost supervisor or incomplete closure leaves the reservation charged.
-`queue` displays the known evidence. After establishing positive
+`queue --raw` displays the known evidence (guard and launcher PIDs, roster,
+coverage, reason); plain `queue` is the readable summary. After establishing positive
 termination evidence for the entire workload, the operator can run
 `lsched reconcile ID --proof 'evidence and where it was verified'`.
 Reconciliation records the attestation and requires an exclusive token

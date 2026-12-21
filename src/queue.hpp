@@ -29,5 +29,5 @@ std::vector<Record> reservations(Store&);
 void advance(Store&, Record&, std::string_view event_type = {}, std::string_view detail = {});
 bool retire(Store&, Record&, Fd& exclusive, std::string_view proof);
 void recover(Store&, const HealthMap&, std::vector<Record>&);
-void queue_report(Store&, const HealthMap&, std::ostream&);
+void queue_report(Store&, const HealthMap&, std::ostream&, bool raw = false);
 }

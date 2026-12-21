@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view usage_text =
     "lsched run [-n N] [-c N] [--mem SIZE] [-t LIMIT] [--estimate TIME]\n"
     "           [-p job|timing|baseline] [-J NAME] [--lane LABEL] [--disk GiB] [--strict-closure] -- program [args...]\n"
-    "lsched queue | history | cancel ID | reconcile ID --proof TEXT\n"
+    "lsched queue [--raw] | history | cancel ID | reconcile ID --proof TEXT\n"
     "lsched attach -- program [args...]\n";
 
 [[noreturn]] void bad(std::string what) { throw std::invalid_argument(std::move(what)); }
@@ -259,9 +259,10 @@ int main(int argc, char** argv)
         }
         install_handlers();
         if (command == "run") return run(argc, argv);
-        if ((command == "queue" || command == "history") && argc == 2) {
+        const bool raw = argc == 3 && std::string_view(argv[2]) == "--raw";
+        if ((command == "queue" && (argc == 2 || raw)) || (command == "history" && argc == 2)) {
             Store store;
-            if (command == "queue") queue_report(store, observe(store), std::cout);
+            if (command == "queue") queue_report(store, observe(store), std::cout, raw);
             else history(store, std::cout);
             return 0;
         }

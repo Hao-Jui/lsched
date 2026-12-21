@@ -181,7 +181,7 @@ struct Fixture {
     {
         Proc p{};
         until([&] {
-            std::istringstream in(output({"queue"}));
+            std::istringstream in(output({"queue", "--raw"}));
             for (std::string line; std::getline(in, line);) {
                 if (!line.starts_with(std::to_string(id) + " ")) continue;
                 const auto at = line.find(field + '=');
@@ -348,7 +348,7 @@ void caps()
     }
     const auto history = f.output({"history"});
     if (occurrences(history, "\tADMIT\t") != 51 || occurrences(history, "\tEND\t") != 50)
-        throw std::runtime_error("lost admission or release\n" + f.output({"queue"}));
+        throw std::runtime_error("lost admission or release\n" + f.output({"queue", "--raw"}));
     for (std::istringstream lines(history); lines;) {
         std::string line;
         std::getline(lines, line);
@@ -359,10 +359,16 @@ void caps()
         expect(memory != line.npos && std::atof(line.c_str() + memory + 11) <= 16.0 - .125,
                "memory overcommit");
     }
-    expect(contains(f.output({"queue"}), "booked_cpu=1 booked_GiB=6"), "unresolved charge was lost");
+    expect(contains(f.output({"queue", "--raw"}), "booked_cpu=1 booked_GiB=6"), "unresolved charge was lost");
+    {
+        const auto view = f.output({"queue"});
+        expect(contains(view, "ID  STATE") && contains(view, "ORPHAN-") && contains(view, "In use: 1 of ")
+                   && contains(view, " 6.0 of "), "readable queue lost the orphan or its charge");
+    }
     until([&] { return !same(launcher); }, "race orphan completed locally");
     f.output({"reconcile", "1", "--proof", "fixture independently tracked the only launcher through exit"});
-    expect(contains(f.output({"queue"}), "booked_cpu=0"), "leaked normal charge");
+    expect(contains(f.output({"queue", "--raw"}), "booked_cpu=0"), "leaked normal charge");
+    expect(contains(f.output({"queue"}), "No live jobs.\n\nIn use: 0 of "), "readable queue after release");
     std::cout << "I1/I5 50 admissions through guard loss and corruption; caps and event counts\n";
 }
 
@@ -383,7 +389,7 @@ void classes()
     until([&] { return contains(read(f.children[later].log), "baseline-exclusive"); }, "baseline exclusion");
     expect(f.wait(baseline).first != 0, "orphan baseline front status");
     until([&] { return !same(launch); }, "orphan baseline original sleep end");
-    const auto q = f.output({"queue"});
+    const auto q = f.output({"queue", "--raw"});
     expect(contains(q, "3 ORPHAN-UNCERTAIN baseline") && contains(q, "baseline=1"), "orphan baseline failed closed");
     f.output({"reconcile", "3", "--proof", "fixture launcher exited and all known startup actors terminated"});
     expect(f.wait(later).first == 0, "admission after baseline reconciliation");
@@ -423,7 +429,7 @@ void helpers()
         Fixture f;
         const auto result = f.cmd({"run", "--", "/bin/zsh", "-c", "echo hi; /bin/sleep 1"});
         expect(result.first == 0 && contains(result.second, "hi")
-               && contains(f.output({"queue"}), "booked_cpu=0"), "ordinary shell did not retire");
+               && contains(f.output({"queue", "--raw"}), "booked_cpu=0"), "ordinary shell did not retire");
         std::cout << "closure shell children: END\n";
     }
     for (const std::string mode : {"group-keep", "group-drop", "keep", "drop", "flag", "policy"}) {
@@ -445,10 +451,10 @@ void helpers()
         f.resume("before-scan");
         if (!residual) {
             until([&] { return contains(f.output({"history"}), "launcher reaped"); }, "launcher reaped before helper");
-            expect(same(helper) && contains(f.output({"queue"}), "booked_cpu=1"), "live helper lost its charge");
+            expect(same(helper) && contains(f.output({"queue", "--raw"}), "booked_cpu=1"), "live helper lost its charge");
         }
         expect(f.wait(job).first == 0, "helper launcher failed");
-        const auto q = f.output({"queue"});
+        const auto q = f.output({"queue", "--raw"});
         const auto history = f.output({"history"});
         if (mode == "flag" || mode == "policy") {
             expect(same(helper) && contains(q, "ORPHAN-UNCERTAIN"), "strict closure lost its charge");
@@ -507,7 +513,7 @@ void transitions()
         const auto victim = f.hit(point);
         expect(signal_to(victim, SIGKILL), "kill at " + point);
         const auto result = f.wait(j);
-        auto q = f.output({"queue"});
+        auto q = f.output({"queue", "--raw"});
         const auto h = f.output({"history"});
         const auto ends = occurrences(h, "\tEND\t");
         expect(ends <= 1, "duplicate terminal decision " + point);
@@ -535,7 +541,7 @@ void recovery_transitions()
             const auto observer = f.start({"queue"}, {{"LSCHED_TEST_POINT", "orphan-history"}});
             expect(signal_to(f.hit("orphan-history"), SIGKILL), "interrupt orphan accounting");
             f.wait(observer);
-            const auto q = f.output({"queue"});
+            const auto q = f.output({"queue", "--raw"});
             expect(contains(q, state) && contains(q, "booked_cpu=1"), "orphan replay lost its charge");
             fs::remove(f.root / "hit-orphan-history");
             if (std::string_view(state) == "ORPHAN-ACCOUNTED") {
@@ -555,11 +561,11 @@ void recovery_transitions()
         const auto reaper = f.start({"queue"}, {{"LSCHED_TEST_POINT", "ticket-history"}});
         expect(signal_to(f.hit("ticket-history"), SIGKILL), "interrupt ticket publication");
         f.wait(reaper);
-        expect(contains(f.output({"queue"}), "1 TICKET"), "ticket replay");
+        expect(contains(f.output({"queue", "--raw"}), "1 TICKET"), "ticket replay");
         waiter = f.start(req, {{"LSCHED_TEST_POINT", "reattach-history"}});
         expect(signal_to(f.hit("reattach-history"), SIGKILL), "interrupt acknowledged reattach");
         f.wait(waiter);
-        expect(contains(f.output({"queue"}), "1 TICKET"), "interrupted reattach changed sequence");
+        expect(contains(f.output({"queue", "--raw"}), "1 TICKET"), "interrupted reattach changed sequence");
         expect(contains(f.output(req), "ADMIT 1"), "restored sequence failed");
     }
     std::cout << "I5/I9/I12 orphan, ticket and reattach event replay after observer or waiter loss\n";
@@ -574,21 +580,21 @@ void corrupt()
     const auto path = f.root / "live/1/record";
     const auto original = read(path);
     write(path, "malformed");
-    expect(contains(f.output({"queue"}), "ORPHAN-UNCERTAIN unreadable-record"), "malformed held record was ignored");
+    expect(contains(f.output({"queue", "--raw"}), "ORPHAN-UNCERTAIN unreadable-record"), "malformed held record was ignored");
     expect(signal_to(guard, SIGKILL) && signal_to(launcher, SIGKILL), "remove test holders");
     f.wait(job);
     until([&] { return !same(launcher); }, "launcher exited");
-    expect(contains(f.output({"queue"}), "HOLD corrupt-state"), "malformed free record was ignored");
+    expect(contains(f.output({"queue", "--raw"}), "HOLD corrupt-state"), "malformed free record was ignored");
     auto plausible = original;
     const auto first_field = plausible.find('\n') + 1;
     const auto status = plausible.find(' ', plausible.find(' ', first_field) + 1) + 1;
     plausible[status] = '5';
     write(path, plausible);
-    expect(contains(f.output({"queue"}), "HOLD corrupt-state"), "plausible corrupt terminal record was trusted");
+    expect(contains(f.output({"queue", "--raw"}), "HOLD corrupt-state"), "plausible corrupt terminal record was trusted");
     write(path, original);
-    expect(contains(f.output({"queue"}), "ORPHAN-UNCERTAIN"), "free token silently freed a charge");
+    expect(contains(f.output({"queue", "--raw"}), "ORPHAN-UNCERTAIN"), "free token silently freed a charge");
     f.output({"reconcile", "1", "--proof", "restored record and verified the only launcher ended"});
-    expect(contains(f.output({"queue"}), "booked_cpu=0"), "reconciliation failed");
+    expect(contains(f.output({"queue", "--raw"}), "booked_cpu=0"), "reconciliation failed");
     std::cout << "I1/I10 held and free corruption and charged token loss\n";
 }
 
@@ -600,9 +606,9 @@ void tickets()
     auto a = f.start(sleep_job(".1", "a", {"--lane", "a"}), {{"LSCHED_TEST_POINT", "waiting"}});
     const auto stopped = f.hit("waiting");
     expect(signal_to(stopped, SIGSTOP), "stop ticket owner");
-    expect(contains(f.output({"queue"}, {{"LSCHED_TEST_TICK", "59000000000"}}), "2 WAITING"),
+    expect(contains(f.output({"queue", "--raw"}, {{"LSCHED_TEST_TICK", "59000000000"}}), "2 WAITING"),
            "live waiter expired less than 60 seconds after heartbeat");
-    const auto q = f.output({"queue"}, {{"LSCHED_TEST_TICK", "61000000000"}});
+    const auto q = f.output({"queue", "--raw"}, {{"LSCHED_TEST_TICK", "61000000000"}});
     expect(contains(q, "2 TICKET"), "expired waiter still eligible");
     expect(signal_to(stopped, SIGKILL), "kill ticket owner");
     f.wait(a);
@@ -622,9 +628,9 @@ void tickets()
     auto dead = f.start(sleep_job(".1", "dead"), {{"LSCHED_FIXTURE_DISK", "HOLD"}, {"LSCHED_TEST_POINT", "waiting"}});
     expect(signal_to(f.hit("waiting"), SIGKILL), "kill held, unadmitted waiter");
     f.wait(dead);
-    expect(contains(f.output({"queue"}), "4 TICKET"), "dead waiter's ticket missing");
-    expect(contains(f.output({"queue"}, {{"LSCHED_TEST_TICK", "3540000000000"}}), "4 TICKET"), "ticket expired before 60 minutes");
-    expect(!contains(f.output({"queue"}, {{"LSCHED_TEST_TICK", "3660000000000"}}), "4 TICKET"), "expired ticket still retained");
+    expect(contains(f.output({"queue", "--raw"}), "4 TICKET"), "dead waiter's ticket missing");
+    expect(contains(f.output({"queue", "--raw"}, {{"LSCHED_TEST_TICK", "3540000000000"}}), "4 TICKET"), "ticket expired before 60 minutes");
+    expect(!contains(f.output({"queue", "--raw"}, {{"LSCHED_TEST_TICK", "3660000000000"}}), "4 TICKET"), "expired ticket still retained");
     std::cout << "I8/I9 age decisions in core; stop, expiry, priority edit and unique reattach in CLI\n";
 }
 
@@ -703,7 +709,7 @@ void nested_siblings()
 
     const auto second = f.start(args("128MiB", "1", "1"), outer);
     f.from_queue(3, "launcher");
-    auto q = f.output({"queue"});
+    auto q = f.output({"queue", "--raw"});
     expect(occurrences(q, "nested_parent=1 ") == 2 && contains(q, "booked_cpu=2 booked_GiB=0.5 jobs=1"),
            "fitting children are counted twice or did not overlap");
     expect(f.wait(second).first == 0 && f.wait(first).first == 0, "fitting sibling exits");
@@ -740,7 +746,7 @@ void nested_siblings()
     expect(occurrences(h, "\tENQ\t") == 1 && occurrences(h, "\tADMIT\t") == 1
            && !contains(q, "WAITING"), "nested submissions entered the admission queue");
     f.output({"cancel", "1"});
-    expect(f.wait(parent).first != 0 && contains(f.output({"queue"}), "booked_cpu=0"), "outer closure");
+    expect(f.wait(parent).first != 0 && contains(f.output({"queue", "--raw"}), "booked_cpu=0"), "outer closure");
     std::cout << "nested siblings: depth two, immediate envelope and one machine admission\n";
 }
 
@@ -752,7 +758,7 @@ void migration()
     write(enabled, "legacy accepting");
     const auto old = f.cmd({"run", "--", self, "legacy", f.root.string()});
     expect(old.first == 0 && contains(read(calendar), "legacy fixture row"), "legacy fixture before cutover");
-    expect(contains(f.output({"queue"}), "booked_cpu=0"), "fixture legacy writer stayed charged");
+    expect(contains(f.output({"queue", "--raw"}), "booked_cpu=0"), "fixture legacy writer stayed charged");
     const int fd = open(calendar.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
     expect(fd >= 0, "open concurrent legacy append");
     write(f.root / "rewrite", "rewritten legacy row\n");
@@ -762,7 +768,7 @@ void migration()
     fs::remove(enabled);
     const auto blocked = f.cmd({"run", "--", self, "legacy", f.root.string()});
     expect(blocked.first == 75 && !contains(read(calendar), "legacy fixture row"), "old fixture writer still active");
-    expect(contains(f.output({"queue"}), "booked_cpu=0"), "failed command stayed charged");
+    expect(contains(f.output({"queue", "--raw"}), "booked_cpu=0"), "failed command stayed charged");
     expect(f.cmd(sleep_job(".01", "post-cutover")).first == 0, "single authoritative writer");
     std::cout << "I7 temporary coordinated cutover and old-inode lost append control\n";
 }
@@ -779,13 +785,13 @@ void teardown()
         expect(helper.pid, "missing escape process");
         expect(f.wait(job).first != 0, "deadline did not request escalation");
         until([&] { return !same(helper); }, "TERM-ignoring escape received KILL");
-        const auto q = f.output({"queue"});
+        const auto q = f.output({"queue", "--raw"});
         expect(contains(q, "booked_cpu=0"), "observed guard stop did not release after teardown");
     }
     {
         Fixture f;
         const auto job = f.cmd(sleep_job(".05", "no-visibility"), {{"LSCHED_TEST_HIDE_PROCESSES", "1"}});
-        expect(job.first == 0 && contains(f.output({"queue"}), "ORPHAN-UNCERTAIN"), "incomplete visibility released charge");
+        expect(job.first == 0 && contains(f.output({"queue", "--raw"}), "ORPHAN-UNCERTAIN"), "incomplete visibility released charge");
         f.output({"reconcile", "1", "--proof", "fixture observed local leaf exit through waitpid"});
     }
     {
@@ -816,7 +822,7 @@ void ownership_prefix()
         job.insert(job.end(), payload.begin(), payload.end());
         const auto result = f.cmd(job);
         expect(!declared || result.first == 0, "prefix fixture launcher failed");
-        const auto q = f.output({"queue"});
+        const auto q = f.output({"queue", "--raw"});
         const auto h = f.output({"history"});
         expect(contains(h, "\tFINISH\t1\t"), "prefix fixture did not finish");
         expect(declared ? contains(q, "booked_cpu=0") && contains(h, "certified local closure")
@@ -857,11 +863,11 @@ void raw_mpi(const std::string& launcher, const std::string& rank)
             until([&] { return contains(f.output({"history"}), "launcher reaped"); }, "raw MPI launcher reaped");
             for (std::size_t i = 1; i < f.known.size(); ++i)
                 expect(same(f.known[i]), "raw MPI actor ended before fence probe");
-            expect(contains(f.output({"queue"}), "booked_cpu=2"), "raw MPI lost its charge with live ranks");
+            expect(contains(f.output({"queue", "--raw"}), "booked_cpu=2"), "raw MPI lost its charge with live ranks");
         }
         expect(f.wait(front).first == 0, "raw MPI launcher exit");
         const auto h = f.output({"history"});
-        expect(contains(f.output({"queue"}), "ORPHAN-UNCERTAIN")
+        expect(contains(f.output({"queue", "--raw"}), "ORPHAN-UNCERTAIN")
                && contains(h, "MPI launch requires an ownership declaration")
                && (!background || (contains(h, "waited_token=0") && contains(h, "waited_session=1"))),
                "raw MPI did not fail closed with expected evidence:\n" + h);
@@ -933,7 +939,7 @@ void mpi_matrix(const std::string& launcher, const std::string& rank, const std:
             }
             expect(signal_to(l, SIGKILL), "stop partially started launcher");
             if (preattach || arm == "late") expect(signal_to(g, SIGKILL), "lose partial startup supervisor");
-            expect(contains(f.output({"queue"}), "booked_cpu=2"), "partial startup lost its charge");
+            expect(contains(f.output({"queue", "--raw"}), "booked_cpu=2"), "partial startup lost its charge");
             if (preattach) f.resume("attach-" + arm);
         } else {
             const auto rank0 = actor_marker("entered.0");
@@ -954,7 +960,7 @@ void mpi_matrix(const std::string& launcher, const std::string& rank, const std:
                 write(f.root / "allow-helper", "go");
                 actor_marker("helper");
             }
-            expect(contains(f.output({"queue"}), "booked_cpu=2") || arm == "term" || arm == "int",
+            expect(contains(f.output({"queue", "--raw"}), "booked_cpu=2") || arm == "term" || arm == "int",
                    "live MPI lost its charge");
         }
         const auto outcome = f.wait(front);
@@ -966,7 +972,7 @@ void mpi_matrix(const std::string& launcher, const std::string& rank, const std:
             else if (same(p)) signal_to(p, SIGKILL);
         }
         for (const auto p : f.known) until([&] { return !same(p); }, "MPI actor cleanup", 8);
-        const auto q = f.output({"queue"});
+        const auto q = f.output({"queue", "--raw"});
         if (clean || arm == "front-only") {
             expect(contains(q, "booked_cpu=0"), "complete MPI drain did not release");
             if (controller) expect(contains(f.output({"history"}), "certified local closure"), "missing MPI END proof");
@@ -983,16 +989,16 @@ void faults()
     Fixture f;
     const auto full = f.cmd(sleep_job(".05", "cannot-store"), {{"LSCHED_TEST_FULL", "pending"}});
     expect(full.first != 0 && contains(full.second, "No space left"), "full store injected");
-    expect(!contains(f.output({"queue"}), "WAITING"), "failed enqueue exposed waiter");
+    expect(!contains(f.output({"queue", "--raw"}), "WAITING"), "failed enqueue exposed waiter");
     auto job = f.start(sleep_job("5", "boot"));
     const auto guard = f.from_queue(2, "guard");
     const auto launch = f.from_queue(2, "launcher");
     expect(signal_to(guard, SIGKILL) && signal_to(launch, SIGKILL), "remove all holders");
     f.wait(job);
     until([&] { return !same(launch); }, "all holders ended");
-    expect(contains(f.output({"queue"}, {{"LSCHED_TEST_WALL", "-3600"}}), "ORPHAN-UNCERTAIN"),
+    expect(contains(f.output({"queue", "--raw"}, {{"LSCHED_TEST_WALL", "-3600"}}), "ORPHAN-UNCERTAIN"),
            "clock step or current-boot token loss released a reservation");
-    expect(contains(f.output({"queue"}, {{"LSCHED_TEST_BOOT", "different-fixture-boot"}}), "booked_cpu=0"),
+    expect(contains(f.output({"queue", "--raw"}, {{"LSCHED_TEST_BOOT", "different-fixture-boot"}}), "booked_cpu=0"),
            "certified local reboot did not release");
     expect(f.cmd(sleep_job(".01", "after-boot"), {{"LSCHED_TEST_WALL", "-86400"}}).first == 0, "start after clock step");
     expect(contains(f.output({"history"}), "3-1-ADMIT"), "sequence rolled back");

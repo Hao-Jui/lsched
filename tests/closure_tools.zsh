@@ -32,7 +32,7 @@ find_clang() {
     return 1
 }
 for attempt in {1..80}; do
-    ninja_id=$("$bin" queue | awk '/ RUNNING / {split($0,a,"launcher="); print a[2]+0}')
+    ninja_id=$("$bin" queue --raw | awk '/ RUNNING / {split($0,a,"launcher="); print a[2]+0}')
     if [[ -n $ninja_id ]]; then
         cc=$(find_clang "$ninja_id") && break
     fi
