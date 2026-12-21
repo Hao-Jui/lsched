@@ -17,7 +17,7 @@ lsched run --lane "$L" -J solve-01 -n 2 -c 1 --mem 4GiB --disk 1 -t 8m -- \
   lsched-legacy 10 "$W" -- "$W/apps/submission_scripts/celephais_run_solve.sh" \
   2 1 "$B/libexec/celephais/evolution" "$DECK"
 
-# Timing leg, with the bridge taking the timing directory
+# Timing leg, with exclusive admission in lsched
 lsched run --lane "$L" -J timing-01 -p timing -t 5m -n 2 -c 1 --mem 4GiB --disk 1 -- \
   lsched-legacy 7 "$W" -- "$W/apps/submission_scripts/celephais_run_solve.sh" \
   2 1 "$B/libexec/celephais/evolution" "$DECK"
@@ -36,7 +36,9 @@ lsched run --lane "$L" -J suite-01 -n 1 -c 2 --mem 5GiB --disk 1 -t 8m -- \
 
 `lsched queue` prints a table of live jobs (state, class, lane, name, CPUs,
 memory, elapsed time, limit), queued waiters with what they wait for, and the
-machine totals against the caps. Scripts parse `lsched queue --raw`, one
-`key=value` line per job and a final totals line. A bridge waiting for legacy capacity shows as active and prints
-its HOLD reason to the lane's log. For ORPHAN, inspect `lsched history`
-and ask the dispatcher to reconcile after verifying the whole workload ended.
+machine totals against the caps. TIME measures execution from admission.
+WAIT TIME measures time in the queue. Scripts can read `lsched queue --raw`
+for individual `key=value` fields and machine totals. A waiting job holds
+no resources. Cancel a queued or live job with `lsched cancel ID`.
+For ORPHAN, inspect `lsched history` and ask the dispatcher to reconcile
+after verifying the whole workload ended.

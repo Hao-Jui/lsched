@@ -29,7 +29,16 @@ Timing and baseline jobs require a limit of at most 15 minutes. Ordinary
 jobs can omit it. Estimates are informational. `--disk` passes projected
 GiB to the installed machine disk gate. Its default is 1 GiB.
 
-Use `lsched cancel ID` to signal your live supervisor. A nested `run`
+`--exclusive` reserves the scheduler for one job. Timing and baseline
+jobs request the same property. The dispatcher priority and normal
+ageing rules govern queue order. An aged exclusive job drains the pool.
+Backfill requires a provable end before the drain deadline. `TIME`
+measures elapsed execution from admission and `WAIT TIME` measures the
+queue wait. The payload receives `LSCHED_EXCLUSIVE` (1 or 0) and
+`LSCHED_DEADLINE_EPOCH` (UTC epoch seconds, empty for an unlimited job).
+The guard enforces the deadline using a monotonic clock.
+
+Use `lsched cancel ID` to remove a waiter or signal your live supervisor. A nested `run`
 validates the current reservation and execs within it. Its declarations
 must fit the immediate parent's CPU and memory envelope after charging
 its live direct children. A grandchild consumes its parent's share.
@@ -103,21 +112,9 @@ Automatic orphan termination, advanced cancellation, agent lifecycle
 ties, persistent submission, RunController integration, dated reservations,
 dependency graphs, preemption and any daemon.
 
-## Legacy calendar transition
+## Legacy bridge arguments
 
-Use `lsched run … -- lsched-legacy MINUTES WORKTREE -- PROGRAM …` while
-legacy-only sessions remain active. The bridge books the reservation's
-declared memory, CPU and disk through that worktree's calendar before
-starting the payload. Use a unique lane and job-name pair per booking.
-It prints each legacy HOLD reason once. The payload must wait for its
-work to finish, and the booking minutes must cover execution and teardown.
-For timing, the bridge owns the existing timing directory through the
-workload.
-
-Waits follow lsched reservation → legacy booking → legacy timing lock
-(when applicable) → build lock → suite lock. Legacy-only lanes never take
-an lsched reservation, so they cannot form a cycle through lsched.
-The bridge releases its booking before retrying a busy timing lock.
-Mixed legacy calendar writes retain their existing race with other
-legacy callers. See [migration](docs/migration.md) for the suite-lock
-rule during the transition and the quiet point for deleting the bridge.
+Existing commands using `lsched run … -- lsched-legacy MINUTES WORKTREE --
+PROGRAM …` retain the same argv and ownership requirements. The wrapper
+launches the payload and prints the existing `RELEASED` receipt at exit.
+See [migration](docs/migration.md) for the coordinated cutover.

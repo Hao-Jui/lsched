@@ -6,130 +6,25 @@ die() { print -u2 -r -- "lsched-legacy: $*"; exit 2; }
 (( $# >= 4 )) && [[ $1 == <1-> && $3 == -- ]] ||
     die 'usage: lsched-legacy minutes celephais-worktree -- program [args...]'
 [[ -n ${LSCHED_RESERVATION:-} ]] || die 'requires an lsched reservation'
-[[ $LSCHED_CLASS != baseline ]] || die 'baseline requires full scheduler cutover'
-
-minutes=$1
-admit=${2:A}/developer/calendar/admit.zsh
-release=${2:A}/developer/calendar/release.zsh
 shift 3
-[[ -x $admit && -x $release ]] || die 'calendar commands unavailable'
-lane=$LSCHED_LANE label=$LSCHED_LABEL
-prefix=${CELEPHAIS_LOCK_PREFIX:-/tmp/Celephais}
-timing=$prefix-timing.lock.d
-calendar_lock=$LSCHED_DEPLOYMENT_ROOT/legacy-calendar.lock
-: >> "$calendar_lock" || die 'cannot open bridge calendar lock'
-zmodload zsh/system || die 'cannot load zsh/system'
 
-integer booked=0 owned=0 child=0 pending=0 backoff=1
-typeset -A reported
-
-calendar() {
-    local lockfd rc
-    zsystem flock -t 2 -f lockfd "$calendar_lock" || return 75
-    "$@"
-    rc=$?
-    zsystem flock -u "$lockfd"
-    return $rc
-}
-
-release_booking() {
-    (( booked )) || return 0
-    calendar "$release" "$lane" "$label" || return $?
-    booked=0
-}
-
-unlock_timing() {
-    (( owned )) || return 0
-    rm -f -- "$timing/owner" && rmdir -- "$timing" || return $?
-    owned=0
-}
-
-cleanup() {
-    trap '' INT TERM HUP
-    if (( child )); then
-        kill -TERM "$child" 2>/dev/null
-        wait "$child" 2>/dev/null
-    fi
-    unlock_timing || print -u2 -r -- "lsched-legacy: could not remove $timing"
-    release_booking || print -u2 -r -- "lsched-legacy: could not release $lane $label"
-}
-
+integer child=0 pending=0
 interrupt() {
     pending=$1
     if (( child )); then kill -TERM "$child" 2>/dev/null; fi
 }
-trap cleanup EXIT
 trap 'interrupt 130' INT
 trap 'interrupt 143' TERM HUP
 
-hold() {
-    if [[ -z ${reported[$1]-} ]]; then
-        print -r -- "$1"
-        reported[$1]=1
-    fi
-    (( pending )) && exit $pending
-    sleep $backoff
-    (( backoff = backoff < 8 ? backoff * 2 : 8 ))
-}
-
-timing_conflict() {
-    local kind
-    for kind in build suite; do
-        if [[ -d $prefix-$kind.lock.d ]]; then
-            print -r -- "HOLD $kind-lock"
-            return 0
-        fi
-    done
-    return 1
-}
-
-while (( !pending )); do
-    # Finish the legacy check/book operation before honoring a trappable
-    # signal. Its stdout and status determine whether cleanup owns a row.
-    reply=$(trap '' INT TERM HUP
-        calendar "$admit" "$lane" "$label" "$minutes" "$LSCHED_MEM_GIB" "$LSCHED_CPU" --book --disk="$LSCHED_DISK_GIB")
-    rc=$?
-    if (( rc == 75 )); then
-        hold 'HOLD bridge calendar busy'
-        continue
-    fi
-    if (( rc == 1 )) && [[ $reply == HOLD* ]]; then
-        hold "${reply%% \(*}"
-        continue
-    fi
-    (( rc == 0 )) && [[ $reply == ADMIT* ]] || die "legacy admission failed ($rc) $reply"
-    booked=1
-    (( pending )) && exit $pending
-    if [[ $LSCHED_CLASS == timing ]]; then
-        if conflict=$(timing_conflict); then
-            release_booking || die 'could not release booking after legacy lock contention'
-            hold "$conflict"
-            continue
-        fi
-        if ! mkdir -- "$timing" 2>/dev/null; then
-            release_booking || die 'could not release booking after timing lock contention'
-            hold 'HOLD timing-lock'
-            continue
-        fi
-        owned=1
-        print -r -- "lsched-legacy $$ $label $(date -u +%FT%TZ)" > "$timing/owner" ||
-            die 'cannot publish timing lock owner'
-        if conflict=$(timing_conflict); then
-            unlock_timing && release_booking || die 'could not unwind legacy locks'
-            hold "$conflict"
-            continue
-        fi
-    fi
-    print -r -- "$reply"
-    break
-done
-
-(( pending )) && exit $pending
 "$@" <&0 &
 child=$!
 if (( pending )); then kill -TERM "$child" 2>/dev/null; fi
 wait "$child"
 rc=$?
-(( pending )) && exit $pending
-child=0
+if (( pending )); then
+    trap '' INT TERM HUP
+    wait "$child" 2>/dev/null
+    rc=$pending
+fi
+print -r -- "RELEASED $LSCHED_LANE $LSCHED_LABEL at $(date -u +%Y-%m-%dT%H:%MZ)"
 exit $rc
