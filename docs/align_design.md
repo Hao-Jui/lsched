@@ -1,17 +1,17 @@
 # CPU alignment
 
-The guard polls about every 330 ms. It sums user + system CPU nanoseconds for owned
-process identities. `sampled_cpu_ns` includes the first observed lifetime counter
-and later deltas. Short-lived processes and CPU after the last observation can
-escape sampling. FINISH already records peak aggregate footprint and peak RSS.
+The guard polls about every 330 ms and sums user + system CPU for owned identities.
+The old `sampled_cpu_ns` used Mach ticks for first observations and later deltas.
+Convert to nanoseconds. Sampling can miss short-lived processes and late CPU use.
+FINISH already records peak aggregate footprint and peak RSS.
 
 - **A, report use.** Sample the guard-published roster and launcher twice in
-  `queue`. Divide CPU-time deltas by elapsed wall time. This adds a short wait
+  `queue`. Divide CPU-time deltas by elapsed wall time. This adds a 250 ms wait
   to the query and works with existing guards without changing the state format.
   Fast process turnover and delayed discovery can undercount. Show unmeasured
   jobs explicitly, and count the parent scope once for nested reservations.
-  At FINISH report declared, sampled mean and peak cores. Flag a declaration
-  above the sampled peak by at least half a core on normal, measurable runs.
+  At FINISH report declared, sampled mean and peak cores. On normal runs of
+  at least one second, flag declarations at least half a core above both rates.
 - **B, charge observed use.** After a settling window, charging
   `min(declared, measured)` frees headroom only while the workload stays quiet.
   A later ramp can oversubscribe live grants before the next poll. Recharging

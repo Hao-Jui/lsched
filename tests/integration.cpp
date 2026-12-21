@@ -1128,8 +1128,10 @@ void measured_cpu()
         cores = std::atof(view.c_str() + at + 10);
         return cores >= 0.25 && cores <= 1.25;
     }, "one busy child measured against four declared CPUs", 8);
+    const auto total_at = view.find(" measured_cpu=");
     expect(contains(view, "cpu=4 ") && contains(view, "booked_cpu=4")
-           && contains(view, "measured_cpu=") && contains(view, "unmeasured_jobs=0"),
+           && total_at != view.npos && std::atof(view.c_str() + total_at + 14) == cores
+           && contains(view, "unmeasured_jobs=0"),
            "queue lost the declaration or measured total");
     const auto table = f.output({"queue"});
     expect(contains(table, "DECL") && contains(table, "USED") && contains(table, "Reserved: 4 of ")
@@ -1141,7 +1143,10 @@ void measured_cpu()
     const auto finish_at = history.find("\tFINISH\t1\t");
     expect(finish_at != history.npos, "CPU worker did not finish");
     const auto finish = history.substr(finish_at, history.find('\n', finish_at) - finish_at);
-    expect(contains(finish, "declared_cpu=4 mean_cpu=") && contains(finish, " peak_cpu=")
+    const auto mean_at = finish.find("declared_cpu=4 mean_cpu=");
+    const auto peak_at = finish.find(" peak_cpu=");
+    expect(mean_at != finish.npos && std::atof(finish.c_str() + mean_at + 24) >= 0.25
+           && peak_at != finish.npos && std::atof(finish.c_str() + peak_at + 10) >= 0.25
            && contains(finish, "over-declared-cpu"), "FINISH omitted CPU accounting");
     std::cout << "measured CPU: " << cores << " cores with 4 reserved, "
               << finish.substr(finish.find("declared_cpu="), finish.find(" visibility=") - finish.find("declared_cpu="))

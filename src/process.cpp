@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <libproc.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <map>
 #include <sys/proc.h>
 #include <sys/proc_info.h>
@@ -140,11 +141,20 @@ bool deliver(Identity p, int signal)
 
 std::optional<Usage> usage(Identity p)
 {
+    static const auto timebase = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        return info;
+    }();
     rusage_info_v0 value{};
-    if (presence(p) != Presence::alive
+    if (!timebase.denom || presence(p) != Presence::alive
         || proc_pid_rusage(p.pid, RUSAGE_INFO_V0, reinterpret_cast<rusage_info_t*>(&value))
         || presence(p) != Presence::alive) return {};
-    return Usage{value.ri_phys_footprint, value.ri_resident_size, value.ri_user_time + value.ri_system_time};
+    // libproc returns CPU time in Mach ticks. Scale before comparing with wall nanoseconds.
+    const auto ticks = value.ri_user_time + value.ri_system_time;
+    const auto ns = (ticks / timebase.denom) * timebase.numer
+        + (ticks % timebase.denom) * timebase.numer / timebase.denom;
+    return Usage{value.ri_phys_footprint, value.ri_resident_size, ns};
 }
 
 // Incumbent guard.cpp machine counters.
