@@ -395,7 +395,7 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
         }
         if (rows.size() > 1) { out << "\nQueued:\n"; table(out, rows, {0, 5, 6, 7, 8, 9}); }
         if (const auto d = prior(store)) {
-            out << "\nDraining for job " << d->head;
+            out << "\nHolding room for job " << d->head;
             if (d->start == Drain::unknown_start) out << ", waiting for running jobs to finish";
             else out << ", projected to start " << (d->start > t ? "in " + duration(d->start - t) : "now");
             out << ".\n";

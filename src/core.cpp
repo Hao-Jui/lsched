@@ -128,6 +128,24 @@ std::optional<Tick> projected(const Config& cfg, Totals totals,
     }
     return {};
 }
+
+// True if q can start without ever delaying head: beside every set of running jobs that leaves room for head,
+// q still fits as well. End times are not used, so an early or late finish cannot break it.
+// `held` is the set examined so far; a set without room for head has no larger set with room.
+bool leaves_room(const Config& cfg, std::span<const Request> running, const Totals& held,
+                 const Request& head, const Request& q)
+{
+    if (fits(cfg, held, head) != Reason::ready) return true;
+    auto beside = held;
+    add(beside, cfg, head);
+    if (fits(cfg, beside, q) != Reason::ready) return false;
+    for (std::size_t i = 0; i < running.size(); ++i) {
+        auto larger = held;
+        add(larger, cfg, running[i]);
+        if (!leaves_room(cfg, running.subspan(i + 1), larger, head, q)) return false;
+    }
+    return true;
+}
 }
 
 Decision decide(const Config& cfg, std::span<const Reservation> reservations,
@@ -136,17 +154,18 @@ Decision decide(const Config& cfg, std::span<const Reservation> reservations,
 {
     auto hold = [](Reason reason) { return Decision{Decision::hold, reason, {}}; };
     if (!obs.store_ok) return hold(Reason::corrupt);
-    Totals totals;
+    Totals totals, stuck; // stuck: jobs that may never end on their own
     std::vector<const Reservation*> deadlines;
-    bool can_drain = true;
+    std::vector<Request> running;
     for (const auto& r : reservations) {
         if (!charged(r.state)) continue;
         if (!valid(cfg, r.request)) return hold(Reason::corrupt);
         add(totals, cfg, r.request);
+        running.push_back(r.request);
         if (r.state == State::running && r.enforceable_end > obs.now)
             deadlines.push_back(&r);
         else if (r.state != State::prelaunch && (r.state != State::running
-                 || (r.request.enforceable && r.request.limit))) can_drain = false;
+                 || (r.request.enforceable && r.request.limit))) add(stuck, cfg, r.request);
     }
     if (totals.bytes > cfg.bytes || totals.cpu > cfg.cpu || totals.large > 1
         || totals.timing > cfg.timing || (totals.baseline && totals.jobs != 1))
@@ -165,12 +184,14 @@ Decision decide(const Config& cfg, std::span<const Reservation> reservations,
             || (w.request.kind == Class::baseline && !w.baseline_grant)
             || !mature(cfg, w) || (head && head->id < w.id)) continue;
         auto time = projected(cfg, totals, deadlines, w.request, obs.now);
-        // A mature exclusive waiter can drain jobs without provable end times.
-        // With no projection, no backfill can prove that it will finish in time.
-        if (!time && is_exclusive(w.request) && can_drain) time = Drain::unknown_start;
-        if (!time) continue;
-        if (previous && previous->head == w.id && *time != obs.now
-            && (*time > previous->start || previous->start <= obs.now)) continue;
+        const bool slipped = time && previous && previous->head == w.id && *time != obs.now
+            && (*time > previous->start || previous->start <= obs.now);
+        // Running jobs without a provable end still end. Hold room for the oldest mature waiter
+        // unless jobs that may never end leave it none.
+        if (!time || slipped) {
+            if (fits(cfg, stuck, w.request) != Reason::ready) continue;
+            time = Drain::unknown_start;
+        }
         head = &w;
         start = *time;
     }
@@ -190,9 +211,12 @@ Decision decide(const Config& cfg, std::span<const Reservation> reservations,
         if (!w.eligible || !valid(cfg, w.request)
             || (w.request.kind == Class::baseline && !w.baseline_grant)
             || fits(cfg, totals, w.request) != Reason::ready) continue;
-        if (head && (start == Drain::unknown_start || w.id <= head->id || !w.request.enforceable
-                     || !w.request.limit || start - obs.now <= cfg.teardown
-                     || w.request.limit >= start - obs.now - cfg.teardown)) continue;
+        if (head) {
+            const bool ends_first = start != Drain::unknown_start && w.id > head->id && w.request.enforceable
+                && w.request.limit && start - obs.now > cfg.teardown
+                && w.request.limit < start - obs.now - cfg.teardown;
+            if (!ends_first && !leaves_room(cfg, running, {}, head->request, w.request)) continue;
+        }
         if (!chosen || std::tie(w.rank, w.id) < std::tie(chosen->rank, chosen->id)) chosen = &w;
     }
     if (chosen == self) return {Decision::grant, Reason::ready, drain};

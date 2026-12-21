@@ -120,6 +120,138 @@ void lifecost()
     assert(legacy_lifecost_grants == 0);
 }
 
+// Independent of core.cpp: every subset of the running jobs that leaves room for the protected job
+// must also leave room for the newcomer beside it.
+bool cannot_delay(const Config& cfg, const std::vector<Reservation>& live, const Request& head, const Request& q)
+{
+    if (is_exclusive(head) || is_exclusive(q)) return false;
+    for (std::size_t set = 0; set < std::size_t{1} << live.size(); ++set) {
+        std::uint64_t bytes = head.bytes, cpu = head.cpu, large = head.bytes >= cfg.large;
+        bool alone = false;
+        for (std::size_t i = 0; i < live.size(); ++i) {
+            if (!(set >> i & 1)) continue;
+            const auto& r = live[i].request;
+            bytes += r.bytes, cpu += r.cpu, large += r.bytes >= cfg.large, alone |= is_exclusive(r);
+        }
+        if (alone || bytes > cfg.bytes || cpu > cfg.cpu || large > 1) continue;
+        if (bytes + q.bytes > cfg.bytes || cpu + q.cpu > cfg.cpu || large + (q.bytes >= cfg.large) > 1) return false;
+    }
+    return true;
+}
+
+// Small jobs without a provable end arrive without pause and with better priority. The wide job must start at
+// the very tick at which it would have started had no job arrived after it was protected.
+void starvation(unsigned seed)
+{
+    std::mt19937 rng(seed);
+    const auto pick = [&](unsigned n) { return rng() % n; };
+    const Request wide{Class::job, (1 + pick(5)) * gib, 8 + pick(seed % 2 ? 5 : 1)};
+    const auto small = [&] {
+        return Request{Class::job, (1 + pick(seed % 3 ? 2 : 1)) * gib / 2, 1 + pick(seed % 3 ? 3 : 1), 60 * second};
+    };
+    std::vector<Reservation> live;
+    std::map<Id, Tick> end;
+    std::vector<Waiter> wait{{1, wide, 9, 0, true, false}};
+    std::optional<Drain> drain;
+    std::optional<Tick> expected;
+    Id next = 2;
+    for (Tick now = 0;; ++now) {
+        assert(now < 5000);
+        std::erase_if(live, [&](const Reservation& r) { return end[r.id] <= now; });
+        while (wait.size() < 9) wait.push_back({next++, small(), pick(3), 0, true, false});
+        auto polls = wait;
+        std::shuffle(polls.begin(), polls.end(), rng);
+        for (const auto& w : polls) {
+            const auto d = decide(defaults, live, wait, w.id, {now, true, true, true}, drain);
+            drain = d.drain;
+            if (d.action != Decision::grant) continue;
+            if (w.id == 1) {
+                assert(expected && now == *expected);
+                if (seed % 6 == 0) assert(!live.empty()); // One-CPU jobs: room was made without emptying the machine.
+                return;
+            }
+            live.push_back({w.id, w.request, State::running, {}});
+            end[w.id] = now + 1 + pick(40);
+            std::erase_if(wait, [&](const Waiter& x) { return x.id == w.id; });
+            auto& protected_job = *std::ranges::find(wait, Id{1}, &Waiter::id);
+            if (protected_job.age < defaults.job_age && ++protected_job.age == defaults.job_age) {
+                for (Tick t = now;; ++t) {
+                    unsigned cpu = wide.cpu;
+                    auto bytes = wide.bytes;
+                    for (const auto& r : live) if (t == now || end[r.id] > t) cpu += r.request.cpu, bytes += r.request.bytes;
+                    if (cpu > defaults.cpu || bytes > defaults.bytes) continue;
+                    expected = t;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void protected_room()
+{
+    const auto job = [](unsigned cpu, std::uint64_t bytes = gib) { return Request{Class::job, bytes, cpu, 60 * second}; };
+    const auto running = [&](Id id, Request q) { return Reservation{id, q, State::running, {}}; };
+    const Drain room{10, Drain::unknown_start};
+    std::vector<Waiter> wait{{10, job(8), 1, 30, true, false}, {11, job(4), 0, 0, true, false}};
+
+    // Backfill that fits beside the protected job in every finishing order goes ahead.
+    std::vector<Reservation> live{running(1, job(8))};
+    const auto beside = decide(defaults, live, wait, 11, kernel);
+    assert(beside.action == Decision::grant && beside.drain == room);
+
+    // Three CPUs are free, but the newcomer would occupy room the protected job needs beside job 1.
+    live = {running(1, job(4)), running(2, job(5))};
+    wait[1].request = job(1);
+    const auto held = decide(defaults, live, wait, 11, kernel);
+    assert(held.action == Decision::drain_armed && held.reason == Reason::drain && held.drain == room);
+
+    // Resource release: job 2 ends, the protected job starts at once beside job 1, and protection ends with it.
+    auto after = live;
+    after.pop_back();
+    assert(decide(defaults, after, wait, 11, kernel, room).action != Decision::grant);
+    assert(decide(defaults, after, wait, 10, kernel, room).action == Decision::grant);
+    after.push_back(running(10, job(8)));
+    const std::vector<Waiter> left{wait[1]};
+    assert(!decide(defaults, after, left, 11, kernel, room).drain);
+
+    // Cancellation, or a launcher that died, releases the room in the next decision.
+    const auto cancelled = decide(defaults, live, left, 11, kernel, room);
+    assert(cancelled.action == Decision::grant && !cancelled.drain);
+    wait[0].eligible = false;
+    const auto dead = decide(defaults, live, wait, 11, kernel, room);
+    assert(dead.action == Decision::grant && !dead.drain);
+    wait[0].eligible = true;
+
+    // The next aged job is protected once the first is gone.
+    auto two = wait;
+    two.push_back({12, job(9), 1, 30, true, false});
+    assert(decide(defaults, live, two, 11, kernel).drain == room);
+    two.erase(two.begin());
+    assert(decide(defaults, live, two, 11, kernel, room).drain == (Drain{12, Drain::unknown_start}));
+
+    // An orphan may never end: it suspends protection only if the protected job cannot fit beside it.
+    live[0].state = State::uncertain;
+    assert(decide(defaults, live, wait, 11, kernel).drain == room);
+    std::swap(live[0].state, live[1].state);
+    assert(decide(defaults, live, wait, 11, kernel).action == Decision::grant);
+
+    // Memory follows the same rule as CPUs.
+    live = {running(1, job(1, 8 * gib))};
+    wait[0].request = job(1, 10 * gib);
+    wait[1].request = job(1, 5 * gib);
+    assert(decide(defaults, live, wait, 11, kernel).action == Decision::grant);
+    live = {running(1, job(1, 4 * gib)), running(2, job(1, 5 * gib))};
+    assert(decide(defaults, live, wait, 11, kernel).action == Decision::drain_armed);
+
+    // A projected start that slips keeps the room instead of dropping it for one decision.
+    const Request bounded{Class::job, gib, 10, 60 * second, 0, true};
+    live = {{1, bounded, State::running, 60 * second}};
+    wait[0].request = job(8);
+    wait[1].request = job(2);
+    assert(decide(defaults, live, wait, 11, kernel, Drain{10, 20 * second}).drain == room);
+}
+
 void nested_trace(unsigned seed)
 {
     std::mt19937 rng(seed);
@@ -236,7 +368,8 @@ void run(unsigned seed)
         check(!is_exclusive(who.request) || live.empty());
         const auto end = who.request.limit && who.request.enforceable
             ? std::optional(now + who.request.limit + cfg.teardown) : std::nullopt;
-        if (drain) check(end && *end < drain->start);
+        if (drain) check((end && drain->start != Drain::unknown_start && *end < drain->start)
+                         || cannot_delay(cfg, live, std::ranges::find(wait, drain->head, &Waiter::id)->request, who.request));
         live.push_back({who.id, who.request, State::running, end});
         events.push_back({who.id, live.back()});
         if (drain) {
@@ -284,9 +417,11 @@ int main()
     edges();
     ageing();
     lifecost();
+    protected_room();
+    for (unsigned seed = 0; seed < 512; ++seed) starvation(seed);
     for (unsigned seed = 0; seed < 256; ++seed) {
         run(seed);
         nested_trace(seed);
     }
-    std::puts("core: 256 fixed seeds with nested traces, focused EASY cases and LIFECOST regression passed");
+    std::puts("core: 256 fixed seeds with nested traces, focused EASY cases, LIFECOST and wide-job starvation regressions passed");
 }

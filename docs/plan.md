@@ -44,8 +44,9 @@ Hold the main lock for local state operations. Finish it before process
 scans, external calls, spawning, or waiting. Acquire reservation, build
 directory, then suite capacity. Launch behind a one-use gate, keep unknown
 work charged, and require positive proof plus EX flock to retire a job.
-Projected backfill protection includes teardown and disarms when enforcement
-is lost. The 4/30 thresholds decide when a waiter matures.
+Projected backfill protection includes teardown. When enforcement is lost or a
+projection slips, room is held without a start time, unless jobs that may never
+end leave none. The 4/30 thresholds decide when a waiter matures.
 
 | Step | Commit |
 |---|---|

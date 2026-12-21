@@ -31,8 +31,12 @@ GiB to the installed machine disk gate. Its default is 1 GiB.
 
 `--exclusive` reserves the scheduler for one job. Timing and baseline
 jobs request the same property. The dispatcher priority and normal
-ageing rules govern queue order. An aged exclusive job drains the pool.
-Backfill requires a provable end before the drain deadline. `TIME`
+ageing rules govern queue order. The oldest aged job, wide or exclusive,
+has its room held until it fits. A newer job still starts if it provably
+ends first, or if it fits beside the protected job whatever the order in
+which the running jobs end. An exclusive job therefore empties the pool,
+and a wide job only as far as it needs. Cancelling the protected job or
+losing its launcher frees the room. `TIME`
 measures elapsed execution from admission and `WAIT TIME` measures the
 queue wait. The payload receives `LSCHED_EXCLUSIVE` (1 or 0) and
 `LSCHED_DEADLINE_EPOCH` (UTC epoch seconds, empty for an unlimited job).

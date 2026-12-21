@@ -1192,6 +1192,54 @@ void guard_group()
 }
 }
 
+void wide_job()
+{
+    Fixture f;
+    // A shell payload has no provable end, as nearly every real job.
+    const auto job = [](const std::string& duration, std::string name, Args args) {
+        args = sleep_job(duration, std::move(name), std::move(args));
+        args.resize(args.size() - 2);
+        args.insert(args.end(), {"/bin/sh", "-c", "sleep " + duration + "; :"});
+        return args;
+    };
+    std::vector<std::size_t> small;
+    const auto submit = [&] {
+        // Staggered lengths, so that eight CPUs never fall free at once by chance.
+        small.push_back(f.start(job(std::to_string(1 + .3 * (small.size() % 7)),
+                                    "small-" + std::to_string(small.size()), {"-t", "1m"})));
+    };
+    for (unsigned i = 0; i < 6; ++i) submit();
+    f.from_queue(6, "launcher");
+    const auto wide = f.start(job(".3", "wide", {"-c", "8", "-t", "1m"}));
+    until([&] { return contains(read(f.children[wide].log), "HOLD 7 cpu"); }, "wide job waits");
+    until([&] {
+        const auto history = f.output({"history"});
+        if (contains(history, "\tADMIT\t7\t")) return true;
+        while (small.size() < occurrences(history, "\tADMIT\t") + 5) submit(); // There are always small jobs waiting.
+        return false;
+    }, "wide job admitted under continuous arrivals", 40);
+    expect(f.wait(wide).first == 0, "wide job failed");
+    for (const auto child : small) expect(f.wait(child).first == 0, "small job lost behind the wide job");
+
+    const auto before = f.start(job("30", "steady", {"-c", "5", "-t", "1m"}));
+    const auto first = small.size() + 2;
+    f.from_queue(first, "launcher");
+    const auto again = f.start(job(".1", "wide-again", {"-c", "8", "-t", "1m"}));
+    until([&] { return contains(read(f.children[again].log), "HOLD " + std::to_string(first + 1) + " cpu"); }, "second wide job waits");
+    for (unsigned i = 0; i < 30; ++i)
+        expect(f.cmd(job("0", "age-" + std::to_string(i), {})).first == 0, "ageing admission");
+    // Beside the protected job there is room for four CPUs: one goes ahead, five of the seven free ones do not.
+    expect(f.cmd(job("0", "beside", {})).first == 0, "harmless newcomer held back");
+    const auto held = f.start(job("0", "held", {"-c", "5"}));
+    until([&] { return contains(read(f.children[held].log), "drain"); }, "newcomer held for the protected job");
+    f.output({"cancel", std::to_string(first + 1)});
+    expect(f.wait(held).first == 0 && f.wait(again).first != 0, "cancelled wide job kept its room");
+    expect(contains(f.output({"queue", "--raw"}), "booked_cpu=5"), "steady job ended before the check");
+    f.output({"cancel", std::to_string(first)});
+    f.wait(before);
+    std::cout << "wide job: admitted under continuous small arrivals; cancelling a protected waiter frees its room\n";
+}
+
 int main(int argc, char** argv)
 {
     if (fs::path(argv[0]).filename() == "machine-disk-gate") {
@@ -1212,7 +1260,7 @@ int main(int argc, char** argv)
                      || std::string_view(argv[1]) == "peer-loop")) return actor(argc, argv);
     try {
         expect(argc == 2 || argc == 3 || (argc == 6 && std::string_view(argv[2]) == "--mpi"),
-               "usage: integration path/to/lsched-test [--clock|--cancel|--exclusive|--cpu|--guard-group|--mpi prterun rank interposer]");
+               "usage: integration path/to/lsched-test [--clock|--cancel|--exclusive|--wide|--cpu|--guard-group|--mpi prterun rank interposer]");
         binary = fs::absolute(argv[1]).string();
         self = fs::absolute(argv[0]).string();
         std::cout << std::unitbuf;
@@ -1226,6 +1274,7 @@ int main(int argc, char** argv)
             if (test == "--clock") execution_clock();
             else if (test == "--cancel") cancel_waiting();
             else if (test == "--exclusive") explicit_exclusion();
+            else if (test == "--wide") wide_job();
             else if (test == "--cpu") measured_cpu();
             else if (test == "--guard-group") guard_group();
             else throw std::runtime_error("unknown integration case");
@@ -1234,6 +1283,7 @@ int main(int argc, char** argv)
         execution_clock();
         cancel_waiting();
         explicit_exclusion();
+        wide_job();
         measured_cpu();
         guard_group();
         caps();
