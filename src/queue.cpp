@@ -337,7 +337,7 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
     recover(store, health, records);
     if (!raw) {
         const auto t = now();
-        std::vector<std::vector<std::string>> rows{{"ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "TIME", "LIMIT", "NOTE"}};
+        std::vector<std::vector<std::string>> rows{{"   ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "TIME", "LIMIT", "NOTE"}};
         for (const auto& r : records) {
             std::string note = r.parent ? "nested in " + std::to_string(r.parent) : "";
             if (r.state != State::running && r.state != State::prelaunch)
@@ -350,7 +350,7 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
         if (rows.size() > 1) table(out, rows, {0, 5, 6, 7, 8});
         else out << "No live jobs.\n";
         if (!good) out << "State is corrupt: some live records are unreadable (run `lsched queue --raw`). New admissions are held.\n";
-        rows = {{"ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "PRIORITY", "AGE", "WAITING FOR"}};
+        rows = {{"   ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "PRIORITY", "AGE", "WAITING FOR"}};
         for (const auto& r : waiters(store, t)) {
             const auto rank = priority.rank(r.lane);
             rows.push_back({std::to_string(r.id), r.ticket ? "TICKET" : "WAITING", std::string(name(r.request.kind)), r.lane,
