@@ -118,3 +118,14 @@ Existing commands using `lsched run … -- lsched-legacy MINUTES WORKTREE --
 PROGRAM …` retain the same argv and ownership requirements. The wrapper
 launches the payload and prints the existing `RELEASED` receipt at exit.
 See [migration](docs/migration.md) for the coordinated cutover.
+
+## License
+
+Copyright 2026 Hao-Jui Kuan
+
+lsched is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It comes without any warranty. See [LICENSE](LICENSE).
+
+SPDX-License-Identifier: GPL-3.0-or-later
