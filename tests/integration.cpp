@@ -1010,6 +1010,39 @@ void faults()
     expect(contains(f.output({"history"}), "3-1-ADMIT"), "sequence rolled back");
     std::cout << "I12 ENOSPC write error, wall steps, all holders lost and verified different boot\n";
 }
+
+void execution_clock()
+{
+    Fixture f;
+    const auto blocker = f.start(sleep_job("3.5", "occupies", {"-c", "12"}));
+    f.from_queue(1, "launcher");
+    const auto short_job = f.start(sleep_job("1.1", "short-after-wait", {"-t", "2s"}));
+    until([&] { return contains(f.output({"queue"}), "short-after-wait")
+                    && fs::exists(f.root / "waiting/2"); }, "waiter visible");
+    const bool waiting_time = contains(f.output({"queue"}), "WAIT TIME");
+    f.from_queue(2, "launcher");
+    std::istringstream view(f.output({"queue"}));
+    std::string elapsed;
+    for (std::string line; std::getline(view, line);) {
+        if (!contains(line, "short-after-wait")) continue;
+        std::istringstream row(line);
+        std::string column;
+        for (int i = 0; i < 7; ++i) row >> column;
+        row >> elapsed;
+    }
+    expect(f.wait(blocker).first == 0 && f.wait(short_job).first == 0,
+           "waiting consumed a job's runtime limit");
+    const auto long_job = f.start(sleep_job("5", "execution-overrun", {"-t", "1s"}));
+    expect(f.wait(long_job).first != 0, "overrun survived limit");
+    const auto history = f.output({"history"});
+    expect(contains(history, "\tSTOP\t3\tlocal\texecution-overrun\tjob\t1\t134217728\tlimit")
+           && contains(history, "\tEND\t3\t")
+           && contains(f.output({"queue", "--raw"}), "booked_cpu=0"), "execution limit failed to release");
+    expect(elapsed == "0:00" || elapsed == "0:01", "TIME included enqueue wait: " + elapsed);
+    expect(waiting_time, "WAIT TIME missing from queued table");
+    std::cout << "execution clock: queued over limit, ran below limit, overrun stopped and retired\n";
+}
+
 }
 
 int main(int argc, char** argv)
@@ -1030,8 +1063,8 @@ int main(int argc, char** argv)
                      || std::string_view(argv[1]) == "background-mpi"
                      || std::string_view(argv[1]) == "peer-loop")) return actor(argc, argv);
     try {
-        expect(argc == 2 || (argc == 6 && std::string_view(argv[2]) == "--mpi"),
-               "usage: integration path/to/lsched-test [--mpi prterun rank interposer]");
+        expect(argc == 2 || argc == 3 || (argc == 6 && std::string_view(argv[2]) == "--mpi"),
+               "usage: integration path/to/lsched-test [--clock|--mpi prterun rank interposer]");
         binary = fs::absolute(argv[1]).string();
         self = fs::absolute(argv[0]).string();
         std::cout << std::unitbuf;
@@ -1040,6 +1073,13 @@ int main(int argc, char** argv)
             mpi_matrix(fs::absolute(argv[3]).string(), fs::absolute(argv[4]).string(), fs::absolute(argv[5]).string());
             return 0;
         }
+        if (argc == 3) {
+            const auto test = std::string_view(argv[2]);
+            if (test == "--clock") execution_clock();
+            else throw std::runtime_error("unknown integration case");
+            return 0;
+        }
+        execution_clock();
         caps();
         classes();
         drain_lost();

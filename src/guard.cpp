@@ -318,14 +318,17 @@ int supervise(Store& store, Record r, Fd shared, Pipe& gate, Pipe& ready, const 
     }
     std::ostringstream memory;
     memory << std::fixed << std::setprecision(16) << static_cast<double>(r.request.bytes) / gib;
-    const std::array<std::pair<const char*, std::string>, 7> environment{{
+    const auto deadline_epoch = std::chrono::ceil<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch() + std::chrono::nanoseconds(r.deadline - now()));
+    const std::array<std::pair<const char*, std::string>, 8> environment{{
         {marker_key.data(), marker(store, r, inode)},
         {"LSCHED_DEPLOYMENT_ROOT", store.root.string()},
         {"LSCHED_LANE", r.lane},
         {"LSCHED_LABEL", r.label},
         {"LSCHED_CLASS", std::string(name(r.request.kind))},
         {"LSCHED_CPU", std::to_string(r.request.cpu)},
-        {"LSCHED_MEM_GIB", memory.str()}
+        {"LSCHED_MEM_GIB", memory.str()},
+        {"LSCHED_DEADLINE_EPOCH", r.deadline ? std::to_string(deadline_epoch.count()) : ""}
     }};
     Pipe exec_gate, session_ready;
     fault("before-fork", store.root);

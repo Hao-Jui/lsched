@@ -344,20 +344,21 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
                 note += (note.empty() ? "" : "; ") + r.note;
             rows.push_back({std::to_string(r.id), std::string(name(r.state)), std::string(name(r.request.kind)), r.lane,
                             r.label, std::to_string(r.request.cpu), memory(r.request.bytes),
-                            r.boot == store.boot ? duration(t - r.created) : "-",
+                            r.boot == store.boot ? duration(t - r.heartbeat) : "-",
                             r.request.limit ? duration(r.request.limit) : "-", note});
         }
         if (rows.size() > 1) table(out, rows, {0, 5, 6, 7, 8});
         else out << "No live jobs.\n";
         if (!good) out << "State is corrupt: some live records are unreadable (run `lsched queue --raw`). New admissions are held.\n";
-        rows = {{"   ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "PRIORITY", "AGE", "WAITING FOR"}};
+        rows = {{"   ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "PRIORITY", "AGE", "WAIT TIME", "WAITING FOR"}};
         for (const auto& r : waiters(store, t)) {
             const auto rank = priority.rank(r.lane);
             rows.push_back({std::to_string(r.id), r.ticket ? "TICKET" : "WAITING", std::string(name(r.request.kind)), r.lane,
                             r.label, std::to_string(r.request.cpu), memory(r.request.bytes),
-                            rank == unlisted ? "-" : std::to_string(rank), std::to_string(r.age), r.hold});
+                            rank == unlisted ? "-" : std::to_string(rank), std::to_string(r.age),
+                            r.boot == store.boot ? duration((r.ticket ? r.ticket : t) - r.created) : "-", r.hold});
         }
-        if (rows.size() > 1) { out << "\nQueued:\n"; table(out, rows, {0, 5, 6, 7, 8}); }
+        if (rows.size() > 1) { out << "\nQueued:\n"; table(out, rows, {0, 5, 6, 7, 8, 9}); }
         if (const auto d = prior(store))
             out << "\nDraining for job " << d->head << ", projected to start "
                 << (d->start > t ? "in " + duration(d->start - t) : std::string("now")) << ".\n";
@@ -384,7 +385,7 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
         out << " guard=" << r.guard.pid << " launcher=" << r.launcher.pid
             << " roster=" << r.roster.size() << " coverage="
             << (r.coverage == Coverage::leaf ? "leaf" : r.coverage == Coverage::local ? "local" : r.coverage == Coverage::strict ? "strict" : "unknown")
-            << " elapsed_s=" << (r.boot == store.boot ? (now() - r.created) / second : 0)
+            << " elapsed_s=" << (r.boot == store.boot ? (now() - r.heartbeat) / second : 0)
             << " reason=" << r.note << '\n';
     }
     if (!good) {
@@ -394,9 +395,12 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
         }
         out << "HOLD corrupt-state\n";
     }
-    for (const auto& r : waiters(store, now())) {
+    const auto t = now();
+    for (const auto& r : waiters(store, t)) {
         line(r, r.ticket ? "TICKET" : "WAITING");
-        out << " priority=" << priority.rank(r.lane) << " age=" << r.age << " reason=" << r.hold << '\n';
+        out << " priority=" << priority.rank(r.lane) << " age=" << r.age
+            << " wait_s=" << (r.boot == store.boot ? ((r.ticket ? r.ticket : t) - r.created) / second : 0)
+            << " reason=" << r.hold << '\n';
     }
     if (const auto d = prior(store)) out << "DRAIN head=" << d->head << " projected_tick=" << d->start << '\n';
     out << totals_text(store.config, records) << '\n';
