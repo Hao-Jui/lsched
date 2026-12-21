@@ -802,6 +802,30 @@ void teardown()
     std::cout << "I10/I11/I13 restricted visibility, escaped TERM-ignoring child and transaction-owner loss\n";
 }
 
+void ownership_prefix()
+{
+    for (const auto& [payload, declared] : std::vector<std::pair<Args, bool>>{
+             {{"/bin/zsh", "-c", "exit 0", "new deck.toml"}, true},
+             {{"/bin/sh", "-c", "exit 0", "new deck.toml"}, false},
+             {{"/bin/zsh", "-c", "exit 0"}, false},
+             {{"/bin/zsh", "-c"}, false},
+             {{"/bin/zsh", "-c", ":"}, false}}) {
+        Fixture f;
+        write(f.root / "ownership.txt", "strict\nprefix \"/bin/zsh\" -c \"exit 0\"\n");
+        Args job{"run", "--disk", "0", "--"};
+        job.insert(job.end(), payload.begin(), payload.end());
+        const auto result = f.cmd(job);
+        expect(!declared || result.first == 0, "prefix fixture launcher failed");
+        const auto q = f.output({"queue"});
+        const auto h = f.output({"history"});
+        expect(contains(h, "\tFINISH\t1\t"), "prefix fixture did not finish");
+        expect(declared ? contains(q, "booked_cpu=0") && contains(h, "certified local closure")
+                        : contains(q, "ORPHAN-UNCERTAIN") && contains(q, "coverage=strict"),
+               "unexpected prefix declaration match:\n" + h);
+    }
+    std::cout << "ownership prefix: exact executable and required argv matched, shorter and different argv refused\n";
+}
+
 void raw_mpi(const std::string& launcher, const std::string& rank)
 {
     for (const bool background : {false, true}) {
@@ -843,16 +867,21 @@ void raw_mpi(const std::string& launcher, const std::string& rank)
                "raw MPI did not fail closed with expected evidence:\n" + h);
         const auto finish = h.find("FINISH");
         std::cout << h.substr(finish, h.find("ORPHAN", finish) - finish) << '\n';
-        f.output({"reconcile", "1", "--proof", "fixture observed both ranks and launcher finish"});
+        for (const auto p : f.known) until([&] { return !same(p); }, "raw MPI actor exit", 8);
+        until([&] {
+            return f.cmd({"reconcile", "1", "--proof", "fixture observed both ranks and launcher finish"}).first == 0;
+        }, "complete raw MPI reconciliation probe", 8);
     }
 }
 
 void mpi_matrix(const std::string& launcher, const std::string& rank, const std::string& interposer)
 {
-    for (const std::string arm : {"natural", "term", "int", "kill", "guard-only", "front-only",
+    for (const std::string arm : {"controller-prefix", "natural", "term", "int", "kill", "guard-only", "front-only",
                                   "guard-launcher", "pre0", "pre1", "late", "single-rank", "helper",
                                   "before-open", "before-lock"}) {
         Fixture f;
+        const bool controller = arm == "controller-prefix";
+        const bool clean = controller || arm == "natural" || arm == "helper";
         const bool preattach = arm == "before-open" || arm == "before-lock";
         const bool partial = preattach || arm == "pre0" || arm == "pre1" || arm == "late";
         Args payload{self, "launch-mpi", launcher, "-n", "2", "-x", "LSCHED_RESERVATION",
@@ -871,7 +900,15 @@ void mpi_matrix(const std::string& launcher, const std::string& rank, const std:
             payload.insert(payload.end(), {"-x", "SC_HELPER"});
         }
         payload.insert(payload.end(), {binary, "attach", "--", rank, "1"});
-        f.certify(payload);
+        if (controller) {
+            payload.erase(payload.begin() + 1);
+            payload.insert(payload.begin() + 1, {"changing deck.toml", "--lsched-reentry=2:1:0.2GiB"});
+            std::ostringstream contract;
+            contract << "prefix " << std::quoted(self) << '\n';
+            write(f.root / "ownership.txt", contract.str());
+        } else {
+            f.certify(payload);
+        }
         Args job{"run", "-n", "2", "--mem", "0.2GiB", "--disk", "0", "-t", "9s", "--"};
         job.insert(job.end(), payload.begin(), payload.end());
         const auto front = f.start(job, env);
@@ -921,17 +958,18 @@ void mpi_matrix(const std::string& launcher, const std::string& rank, const std:
                    "live MPI lost its charge");
         }
         const auto outcome = f.wait(front);
-        if (arm == "natural" || arm == "helper")
+        if (clean)
             expect(outcome.first == 0, "MPI launcher failed " + outcome.second);
         for (const auto p : f.known) {
-            if (arm == "natural" || arm == "helper" || arm == "front-only")
+            if (clean || arm == "front-only")
                 until([&] { return !same(p); }, "natural MPI actor exit", 8);
             else if (same(p)) signal_to(p, SIGKILL);
         }
         for (const auto p : f.known) until([&] { return !same(p); }, "MPI actor cleanup", 8);
         const auto q = f.output({"queue"});
-        if (arm == "natural" || arm == "helper" || arm == "front-only") {
+        if (clean || arm == "front-only") {
             expect(contains(q, "booked_cpu=0"), "complete MPI drain did not release");
+            if (controller) expect(contains(f.output({"history"}), "certified local closure"), "missing MPI END proof");
         } else if (contains(q, "booked_cpu=2")) {
             f.output({"reconcile", "1", "--proof", "fixture confirmed all local launcher, rank, helper and startup actors exited"});
         }
@@ -969,6 +1007,10 @@ int main(int argc, char** argv)
         std::cout << "DISK fixture " << (hold ? "hold" : "admit") << '\n';
         return hold ? 1 : 0;
     }
+    if (argc > 3 && std::string_view(argv[2]) == "--lsched-reentry=2:1:0.2GiB") {
+        execv(argv[3], argv + 3);
+        return 127;
+    }
     if (argc > 1 && (std::string_view(argv[1]) == "helper" || std::string_view(argv[1]) == "emit"
                      || std::string_view(argv[1]) == "lock-fd" || std::string_view(argv[1]) == "launch-mpi"
                      || std::string_view(argv[1]) == "ordered" || std::string_view(argv[1]) == "legacy"
@@ -990,6 +1032,7 @@ int main(int argc, char** argv)
         classes();
         drain_lost();
         helpers();
+        ownership_prefix();
         attachment();
         transitions();
         recovery_transitions();

@@ -3,9 +3,9 @@
 Use the dispatcher's installed `lsched` and `lsched-legacy`. Set `W` to your
 worktree, `B` to its build directory, `L` to your lane, and `DECK` to the
 input file. Use unique job names and budget the full workload and cleanup.
-This example assumes a solver binary at `$B/libexec/celephais/evolution`.
-For MPI, have the dispatcher review the rank attachment and declare the
-exact launch contract in `ownership.txt` before relying on automatic release.
+For `machine = "mini"`, the dispatcher reviews rank attachment and adds
+`prefix "/absolute/path/to/bin/celephais"` to `ownership.txt` for the
+controller. Bridged MPI commands need a separate declaration for their argv.
 
 ```zsh
 # Build

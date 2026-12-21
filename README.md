@@ -70,11 +70,15 @@ that daemonises on purpose (double fork, `setsid`, token closed) is
 outside the guarantee: declare it and run it under strict closure.
 
 The built-in leaf declarations cover absolute `/bin/sleep`,
-`/usr/bin/true`, and `/usr/bin/false`. Other declarations list exact
-absolute argv in `ownership.txt`, with C++ quoted-string syntax for
-arguments with whitespace. Declare only invocations whose executable,
-inputs, launch helpers, ranks and descendants honor the local token and
-startup contract through exit. Stage 1 uses the leaf contracts' enforceable
+`/usr/bin/true`, and `/usr/bin/false`. In `ownership.txt`, a declaration
+can list exact argv or start with `prefix` to allow one or more additional
+arguments. Both forms require the exact absolute executable path. Use
+quoted strings for arguments containing whitespace. For a reviewed MPI
+controller with per-run arguments, use `prefix "/absolute/path/to/controller"`.
+Declare a prefix only when the reviewed executable, every allowed argument
+suffix and input, and all launch helpers and ranks honor the local token
+and startup contract through exit. A prefix uses the same closure checks
+as an exact declaration. Stage 1 uses the leaf contracts' enforceable
 release limits for drain and backfill projections. An interrupted launch
 under a local declaration may still need reconciliation.
 

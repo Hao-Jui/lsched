@@ -403,11 +403,19 @@ Coverage coverage(const Store& store, char* const argv[], bool strict)
             if (line == "strict") { strict = true; continue; }
             std::istringstream fields(line);
             std::string argument;
-            std::size_t i = 0;
-            for (; argv[i]; ++i) {
-                if (!(fields >> std::quoted(argument)) || argument != argv[i]) break;
+            if (!(fields >> std::quoted(argument))) continue;
+            const bool prefix = argument == "prefix";
+            if (prefix && !(fields >> std::quoted(argument))) continue;
+            if (argument != argv[0] || !fs::path(argument).is_absolute()) continue;
+            for (std::size_t i = 1;; ++i) {
+                fields >> std::ws;
+                if (fields.eof()) {
+                    const bool has_suffix = argv[i] != nullptr;
+                    if (prefix == has_suffix) return Coverage::local;
+                    break;
+                }
+                if (!argv[i] || !(fields >> std::quoted(argument)) || argument != argv[i]) break;
             }
-            if (!argv[i] && !(fields >> argument) && fs::path(argv[0]).is_absolute()) return Coverage::local;
         }
     } catch (const std::system_error& e) {
         if (e.code().value() != ENOENT) throw;
