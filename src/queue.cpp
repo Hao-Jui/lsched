@@ -168,6 +168,23 @@ Handle enqueue(Store& store, Record request)
     return {request.id, std::move(fd)};
 }
 
+bool cancel_waiting(Store& store, Id id)
+{
+    // The caller holds the same transaction lock as admission.
+    Record r;
+    try {
+        r = store.read("waiting", id);
+    } catch (const std::system_error& e) {
+        if (e.code().value() == ENOENT) return false;
+        throw;
+    }
+    ++r.revision;
+    std::vector changes{event(r, "CANCEL", "waiting job cancelled"), relocate("waiting", "retired/wait", id)};
+    if (const auto drain = prior(store); drain && drain->head == id) changes.push_back(drain_change(store, {}));
+    store.commit(changes);
+    return true;
+}
+
 std::vector<Record> live(Store& store, bool& good)
 {
     std::vector<Record> records;
@@ -260,8 +277,6 @@ Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, boo
 {
     const auto lease = store.lock();
     const auto time = now();
-    if (time - sampled >= 2 * second)
-        return {{Decision::hold, Reason::retry, {}}, {}, Fd{}};
     bool good = true;
     auto active = live(store, good);
     recover(store, health, active);
@@ -279,6 +294,9 @@ Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, boo
         wait.push_back({r.id, r.request, priority.rank(r.lane), r.age,
                         r.eligible && !r.ticket, priority.baseline.contains(r.lane)});
     }
+    if (!self) return {{Decision::hold, Reason::missing, {}}, {}, Fd{}};
+    if (time - sampled >= 2 * second)
+        return {{Decision::hold, Reason::retry, {}}, {}, Fd{}};
     for (const auto& r : active) {
         if (r.parent) continue;
         const auto it = health.find(r.id);

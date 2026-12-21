@@ -586,6 +586,7 @@ bool cancel(Store& store, Id id)
     Record r;
     {
         const auto lease = store.lock();
+        if (cancel_waiting(store, id)) return true;
         r = store.read("live", id);
         if (r.uid != geteuid() || r.boot != store.boot || !r.guard.pid
             || (r.state != State::running && r.state != State::prelaunch)) return false;

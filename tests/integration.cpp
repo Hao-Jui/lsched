@@ -130,6 +130,7 @@ struct Fixture {
             const auto fd = open(output.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
             if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0) _exit(126);
             close(fd);
+            if (getenv("LSCHED_RESERVATION")) close(71);
             unsetenv("LSCHED_RESERVATION");
             setenv("LSCHED_ROOT", root.c_str(), 1);
             const auto path = root.string() + ":/opt/homebrew/bin:/usr/bin:/bin";
@@ -1043,6 +1044,33 @@ void execution_clock()
     std::cout << "execution clock: queued over limit, ran below limit, overrun stopped and retired\n";
 }
 
+void cancel_waiting()
+{
+    Fixture f;
+    const auto disk_hold = Env{{"LSCHED_FIXTURE_DISK", "HOLD"}};
+    const auto dead = f.start(sleep_job(".1", "dead-waiter"), disk_hold);
+    until([&] { return contains(read(f.children[dead].log), "HOLD 1"); }, "dead waiter enqueued");
+    expect(signal_to(f.children[dead].process, SIGTERM), "terminate waiting client");
+    expect(f.wait(dead).first != 0, "terminated client exited successfully");
+    const auto ticket = f.output({"queue", "--raw"});
+    expect(contains(ticket, "1 TICKET") && contains(ticket, "booked_cpu=0"), "dead waiter charged");
+    expect(f.cmd(sleep_job(".1", "after-dead", {"-c", "12"})).first == 0, "dead waiter blocked full CPU");
+
+    const auto live = f.start(sleep_job(".1", "cancel-waiter"), disk_hold);
+    until([&] { return contains(read(f.children[live].log), "HOLD 3"); }, "live waiter enqueued");
+    const auto cancelled = f.cmd({"cancel", "3"});
+    if (cancelled.first) {
+        signal_to(f.children[live].process, SIGTERM);
+        f.wait(live);
+    }
+    expect(cancelled.first == 0, "waiting cancel failed: " + cancelled.second);
+    expect(f.wait(live).first != 0, "cancelled waiter ran");
+    f.output({"cancel", "1"});
+    const auto q = f.output({"queue", "--raw"});
+    expect(!contains(q, "3 WAITING") && !contains(q, "1 TICKET") && contains(q, "booked_cpu=0"),
+           "cancel left a wait record or charge");
+    std::cout << "waiting cancel: removed live waiter and reattach ticket by ID\n";
+}
 }
 
 int main(int argc, char** argv)
@@ -1064,7 +1092,7 @@ int main(int argc, char** argv)
                      || std::string_view(argv[1]) == "peer-loop")) return actor(argc, argv);
     try {
         expect(argc == 2 || argc == 3 || (argc == 6 && std::string_view(argv[2]) == "--mpi"),
-               "usage: integration path/to/lsched-test [--clock|--mpi prterun rank interposer]");
+               "usage: integration path/to/lsched-test [--clock|--cancel|--mpi prterun rank interposer]");
         binary = fs::absolute(argv[1]).string();
         self = fs::absolute(argv[0]).string();
         std::cout << std::unitbuf;
@@ -1076,10 +1104,12 @@ int main(int argc, char** argv)
         if (argc == 3) {
             const auto test = std::string_view(argv[2]);
             if (test == "--clock") execution_clock();
+            else if (test == "--cancel") cancel_waiting();
             else throw std::runtime_error("unknown integration case");
             return 0;
         }
         execution_clock();
+        cancel_waiting();
         caps();
         classes();
         drain_lost();

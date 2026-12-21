@@ -230,7 +230,7 @@ int run(int argc, char** argv)
             std::cerr << '\n';
             return launch(store, *attempt.reservation, std::move(attempt.token), job.disk, job.argv);
         }
-        if (attempt.decision.reason == Reason::missing) throw std::runtime_error("waiter expired");
+        if (attempt.decision.reason == Reason::missing) throw std::runtime_error("waiter expired or cancelled");
         auto reason = std::string(name(attempt.decision.reason));
         if (!disk && !report.empty()) reason = report;
         if (reason != last) {

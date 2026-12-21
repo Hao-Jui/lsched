@@ -23,6 +23,7 @@ struct Evaluation {
 };
 
 Handle enqueue(Store&, Record);
+bool cancel_waiting(Store&, Id);
 Evaluation evaluate(Store&, Id, const HealthMap&, bool disk, bool pressure, Tick sampled);
 std::vector<Record> live(Store&, bool& valid);
 std::vector<Record> reservations(Store&);

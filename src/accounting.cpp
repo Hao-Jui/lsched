@@ -90,13 +90,13 @@ void history(Store& store, std::ostream& out)
     std::ranges::stable_sort(rows, {}, [](const Row& r) { return std::pair{r.boot, r.when}; });
     for (const auto& r : rows) {
         if (r.type != "ENQ" && r.type != "REATTACH" && r.type != "HOLD"
-            && r.type != "TICKET" && r.type != "ADMIT") continue;
+            && r.type != "TICKET" && r.type != "ADMIT" && r.type != "CANCEL") continue;
         const auto it = waiting.find(r.id);
         if (it != waiting.end() && it->second.boot == r.boot) {
             const auto& earlier = it->second;
             totals[{earlier.lane, earlier.detail}] += std::max<Tick>(0, r.when - earlier.when);
         }
-        if (r.type == "ADMIT" || r.type == "TICKET") waiting.erase(r.id);
+        if (r.type == "ADMIT" || r.type == "TICKET" || r.type == "CANCEL") waiting.erase(r.id);
         else waiting[r.id] = r;
     }
     for (const auto& [group, duration] : totals)
