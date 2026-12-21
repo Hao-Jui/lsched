@@ -58,6 +58,17 @@ launchers require an ownership declaration. Use `--strict-closure`, or
 put `strict` on its own line in `ownership.txt`, to require a declaration
 for every command.
 
+This default rule is the supported policy on this machine; the search for
+a stronger automatic rule is closed (2026-12-20). Without privilege macOS
+offers no containment that is both complete and automatic: an environment
+marker is lost by `env -i`, kqueue cannot track descendants (`NOTE_TRACK`
+is unsupported), and a same-user process census holds clean jobs for
+unrelated work. Supported workloads are therefore those whose processes
+stay in the job's session or keep the inherited token: builds, test
+suites, solver runs, scripts, and MPI launches that use `attach`. A job
+that daemonises on purpose (double fork, `setsid`, token closed) is
+outside the guarantee: declare it and run it under strict closure.
+
 The built-in leaf declarations cover absolute `/bin/sleep`,
 `/usr/bin/true`, and `/usr/bin/false`. Other declarations list exact
 absolute argv in `ownership.txt`, with C++ quoted-string syntax for
