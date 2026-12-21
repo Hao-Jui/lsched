@@ -9,8 +9,8 @@ controller. Bridged MPI commands need a separate declaration for their argv.
 
 ```zsh
 # Build
-lsched run --lane "$L" -J build-01 -n 1 -c 4 --mem 5GiB --disk 3 -t 10m -- \
-  lsched-legacy 12 "$W" -- "$W/developer/build_lock.zsh" -j 4 -C "$B" evolution
+lsched run --lane "$L" -J build-01 -n 1 -c 1 --mem 2GiB --disk 3 -t 10m -- \
+  lsched-legacy 12 "$W" -- "$W/developer/build_lock.zsh" -j 1 -C "$B" evolution
 
 # Solver
 lsched run --lane "$L" -J solve-01 -n 2 -c 1 --mem 4GiB --disk 1 -t 8m -- \
@@ -33,6 +33,11 @@ lsched run --lane "$L" -J suite-01 -n 1 -c 2 --mem 5GiB --disk 1 -t 8m -- \
     print $$ > "$lock/pid" || exit 1
     ctest --test-dir "$1" -j 2 --output-on-failure' suite "$B"
 ```
+
+Submit every run whose wall or CPU time enters a decision with `-p timing`
+(limit at most 15 minutes). It waits for the running jobs to end and then has
+the machine alone, so group the measurement pairs in few jobs. Do not cancel it
+because it waits, and do not rerun it as an ordinary job.
 
 `lsched queue` prints a table of live jobs (state, class, lane, name, CPUs,
 memory, elapsed time, limit), queued waiters with what they wait for, and the
