@@ -356,20 +356,33 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
     bool good = true;
     auto records = live(store, good);
     recover(store, health, records);
+    const auto measured = [&](const Record& r) -> std::optional<double> {
+        const auto it = health.find(r.id);
+        if (r.state == State::running && r.boot == store.boot && it != health.end()
+            && it->second.guard == r.guard) return it->second.measured_cpu;
+        return {};
+    };
+    double measured_total = 0;
+    unsigned unmeasured = 0;
+    for (const auto& r : records) {
+        if (r.parent || !charged(r.state)) continue;
+        if (const auto cpu = measured(r)) measured_total += *cpu;
+        else ++unmeasured;
+    }
     if (!raw) {
         const auto t = now();
-        std::vector<std::vector<std::string>> rows{{"   ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "TIME", "LIMIT", "NOTE"}};
+        std::vector<std::vector<std::string>> rows{{"   ID", "STATE", "CLASS", "LANE", "NAME", "DECL", "USED", "MEM", "TIME", "LIMIT", "NOTE"}};
         for (const auto& r : records) {
             std::string note = r.parent ? "nested in " + std::to_string(r.parent) : "";
             if (!r.parent && is_exclusive(r.request)) note = "exclusive";
             if (r.state != State::running && r.state != State::prelaunch)
                 note += (note.empty() ? "" : "; ") + r.note;
             rows.push_back({std::to_string(r.id), std::string(name(r.state)), std::string(name(r.request.kind)), r.lane,
-                            r.label, std::to_string(r.request.cpu), memory(r.request.bytes),
+                            r.label, std::to_string(r.request.cpu), cpu_cores(measured(r)), memory(r.request.bytes),
                             r.boot == store.boot ? duration(t - r.heartbeat) : "-",
                             r.request.limit ? duration(r.request.limit) : "-", note});
         }
-        if (rows.size() > 1) table(out, rows, {0, 5, 6, 7, 8});
+        if (rows.size() > 1) table(out, rows, {0, 5, 6, 7, 8, 9});
         else out << "No live jobs.\n";
         if (!good) out << "State is corrupt: some live records are unreadable (run `lsched queue --raw`). New admissions are held.\n";
         rows = {{"   ID", "STATE", "CLASS", "LANE", "NAME", "CPU", "MEM", "PRIORITY", "AGE", "WAIT TIME", "WAITING FOR"}};
@@ -393,9 +406,11 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
         char mem_used[64];
         std::snprintf(mem_used, sizeof mem_used, "%.1f of %.1f GiB", static_cast<double>(used.bytes) / gib,
                       static_cast<double>(store.config.bytes) / gib);
-        out << "\nIn use: " << used.cpu << " of " << store.config.cpu << " CPUs, " << mem_used << ", " << used.jobs
+        out << "\nReserved: " << used.cpu << " of " << store.config.cpu << " CPUs, " << mem_used << ", " << used.jobs
             << (used.jobs == 1 ? " job" : " jobs") << ", timing " << used.timing << " of " << store.config.timing;
         if (used.baseline) out << ", baseline " << used.baseline;
+        out << ".\nMeasured: " << cpu_cores(measured_total) << " cores";
+        if (unmeasured) out << " (" << unmeasured << " reservations unmeasured)";
         out << ".\n";
         return;
     }
@@ -412,6 +427,7 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
             << " roster=" << r.roster.size() << " coverage="
             << (r.coverage == Coverage::leaf ? "leaf" : r.coverage == Coverage::local ? "local" : r.coverage == Coverage::strict ? "strict" : "unknown")
             << " elapsed_s=" << (r.boot == store.boot ? (now() - r.heartbeat) / second : 0)
+            << " used_cpu=" << cpu_cores(measured(r))
             << " reason=" << r.note << '\n';
     }
     if (!good) {
@@ -429,6 +445,7 @@ void queue_report(Store& store, const HealthMap& health, std::ostream& out, bool
             << " reason=" << r.hold << '\n';
     }
     if (const auto d = prior(store)) out << "DRAIN head=" << d->head << " projected_tick=" << d->start << '\n';
-    out << totals_text(store.config, records) << '\n';
+    out << totals_text(store.config, records) << " measured_cpu=" << cpu_cores(measured_total)
+        << " unmeasured_jobs=" << unmeasured << '\n';
 }
 }

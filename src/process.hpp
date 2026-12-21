@@ -20,7 +20,7 @@ struct Usage {
 
 Identity identity(pid_t);
 Presence presence(Identity);
-HealthMap observe(Store&);
+HealthMap observe(Store&, bool measure_cpu = false);
 bool deliver(Identity, int signal);
 std::optional<Usage> usage(Identity);
 Kernel kernel();

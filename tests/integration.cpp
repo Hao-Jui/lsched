@@ -281,6 +281,24 @@ int actor(int argc, char** argv)
         return 0;
     }
     if (mode == "emit") { write(argv[2], "entered"); return 0; }
+    if (mode == "burn-cpu") {
+        const auto child = fork();
+        if (child < 0) return 3;
+        if (!child) {
+            const std::string done = std::string(argv[2]) + ".go";
+            write(argv[2], std::to_string(getpid()));
+            const auto end = std::chrono::steady_clock::now() + 20s;
+            while (access(done.c_str(), F_OK) != 0) {
+                const auto check = std::chrono::steady_clock::now() + 10ms;
+                if (check >= end) _exit(3);
+                while (std::chrono::steady_clock::now() < check) {}
+            }
+            _exit(0);
+        }
+        int status = 0;
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        return status == 0 ? 0 : 3;
+    }
     if (mode == "lock-fd") {
         const auto path = fs::path(getenv("LSCHED_ROOT")) / "lock";
         struct stat expected{};
@@ -363,13 +381,13 @@ void caps()
     expect(contains(f.output({"queue", "--raw"}), "booked_cpu=1 booked_GiB=6"), "unresolved charge was lost");
     {
         const auto view = f.output({"queue"});
-        expect(contains(view, "ID  STATE") && contains(view, "ORPHAN-") && contains(view, "In use: 1 of ")
+        expect(contains(view, "ID  STATE") && contains(view, "ORPHAN-") && contains(view, "Reserved: 1 of ")
                    && contains(view, " 6.0 of "), "readable queue lost the orphan or its charge");
     }
     until([&] { return !same(launcher); }, "race orphan completed locally");
     f.output({"reconcile", "1", "--proof", "fixture independently tracked the only launcher through exit"});
     expect(contains(f.output({"queue", "--raw"}), "booked_cpu=0"), "leaked normal charge");
-    expect(contains(f.output({"queue"}), "No live jobs.\n\nIn use: 0 of "), "readable queue after release");
+    expect(contains(f.output({"queue"}), "No live jobs.\n\nReserved: 0 of "), "readable queue after release");
     std::cout << "I1/I5 50 admissions through guard loss and corruption; caps and event counts\n";
 }
 
@@ -1048,7 +1066,7 @@ void execution_clock()
         if (!contains(line, "short-after-wait")) continue;
         std::istringstream row(line);
         std::string column;
-        for (int i = 0; i < 7; ++i) row >> column;
+        for (int i = 0; i < 8; ++i) row >> column;
         row >> elapsed;
     }
     expect(f.wait(blocker).first == 0 && f.wait(short_job).first == 0,
@@ -1091,6 +1109,43 @@ void cancel_waiting()
            "cancel left a wait record or charge");
     std::cout << "waiting cancel: removed live waiter and reattach ticket by ID\n";
 }
+
+void measured_cpu()
+{
+    Fixture f;
+    const auto marker = f.root / "burner";
+    const auto job = f.start({"run", "-c", "4", "--", self, "burn-cpu", marker.string()});
+    f.from_queue(1, "launcher");
+    until([&] { return !read(marker).empty(); }, "CPU worker entered");
+    f.known.push_back(process(std::stoi(read(marker))));
+    std::string view;
+    double cores = 0;
+    until([&] {
+        view = f.output({"queue", "--raw"});
+        const auto at = view.find(" used_cpu=");
+        expect(at != view.npos, "queue omitted measured CPU");
+        cores = std::atof(view.c_str() + at + 10);
+        return cores >= 0.25 && cores <= 1.25;
+    }, "one busy child measured against four declared CPUs", 8);
+    expect(contains(view, "cpu=4 ") && contains(view, "booked_cpu=4")
+           && contains(view, "measured_cpu=") && contains(view, "unmeasured_jobs=0"),
+           "queue lost the declaration or measured total");
+    const auto table = f.output({"queue"});
+    expect(contains(table, "DECL") && contains(table, "USED") && contains(table, "Reserved: 4 of ")
+           && contains(table, "Measured: "), "table omitted the CPU comparison");
+    std::this_thread::sleep_for(1s);
+    write(marker.string() + ".go", "go");
+    expect(f.wait(job).first == 0, "CPU worker failed");
+    const auto history = f.output({"history"});
+    const auto finish_at = history.find("\tFINISH\t1\t");
+    expect(finish_at != history.npos, "CPU worker did not finish");
+    const auto finish = history.substr(finish_at, history.find('\n', finish_at) - finish_at);
+    expect(contains(finish, "declared_cpu=4 mean_cpu=") && contains(finish, " peak_cpu=")
+           && contains(finish, "over-declared-cpu"), "FINISH omitted CPU accounting");
+    std::cout << "measured CPU: " << cores << " cores with 4 reserved, "
+              << finish.substr(finish.find("declared_cpu="), finish.find(" visibility=") - finish.find("declared_cpu="))
+              << '\n';
+}
 }
 
 int main(int argc, char** argv)
@@ -1105,6 +1160,7 @@ int main(int argc, char** argv)
         return 127;
     }
     if (argc > 1 && (std::string_view(argv[1]) == "helper" || std::string_view(argv[1]) == "emit"
+                     || std::string_view(argv[1]) == "burn-cpu"
                      || std::string_view(argv[1]) == "lock-fd" || std::string_view(argv[1]) == "launch-mpi"
                      || std::string_view(argv[1]) == "ordered" || std::string_view(argv[1]) == "legacy"
                      || std::string_view(argv[1]) == "fd-report"
@@ -1112,7 +1168,7 @@ int main(int argc, char** argv)
                      || std::string_view(argv[1]) == "peer-loop")) return actor(argc, argv);
     try {
         expect(argc == 2 || argc == 3 || (argc == 6 && std::string_view(argv[2]) == "--mpi"),
-               "usage: integration path/to/lsched-test [--clock|--cancel|--exclusive|--mpi prterun rank interposer]");
+               "usage: integration path/to/lsched-test [--clock|--cancel|--exclusive|--cpu|--mpi prterun rank interposer]");
         binary = fs::absolute(argv[1]).string();
         self = fs::absolute(argv[0]).string();
         std::cout << std::unitbuf;
@@ -1126,12 +1182,14 @@ int main(int argc, char** argv)
             if (test == "--clock") execution_clock();
             else if (test == "--cancel") cancel_waiting();
             else if (test == "--exclusive") explicit_exclusion();
+            else if (test == "--cpu") measured_cpu();
             else throw std::runtime_error("unknown integration case");
             return 0;
         }
         execution_clock();
         cancel_waiting();
         explicit_exclusion();
+        measured_cpu();
         caps();
         classes();
         drain_lost();

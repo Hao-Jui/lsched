@@ -127,8 +127,11 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
 {
     int status = 0;
     bool reaped = false, complete = true, stopped = false, signaled = false, guard_stop = false;
-    Tick stop_at = 0, over_cpu_at = 0, prior_tick = now();
+    const auto started = now();
+    Tick stop_at = 0, over_cpu_at = 0, prior_tick = started;
     std::uint64_t peak = 0, peak_rss = 0, sampled_cpu = 0;
+    std::optional<double> peak_cpu;
+    bool sampled = false;
     bool footprint_reported = false, cpu_reported = false;
     std::map<pid_t, std::pair<Identity, std::uint64_t>> last;
     std::map<pid_t, Identity> roster, term_sent;
@@ -159,6 +162,7 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
         for (const auto& p : scan.owned) roster[p.pid] = p;
         std::vector<Identity> changes, active;
         std::uint64_t footprint = 0, rss = 0, cpu = 0;
+        bool saw_delta = false;
         for (const auto& [pid, p] : roster) {
             changes.push_back(p);
             const auto live = presence(p);
@@ -166,10 +170,12 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
             if (live != Presence::alive) continue;
             active.push_back(p);
             if (const auto metrics = usage(p)) {
+                sampled = true;
                 footprint += metrics->footprint;
                 rss += metrics->rss;
                 auto& old = last[pid];
                 if (old.first == p && metrics->cpu_ns >= old.second) {
+                    saw_delta = true;
                     cpu += metrics->cpu_ns - old.second;
                     sampled_cpu += metrics->cpu_ns - old.second;
                 } else if (old.first != p) {
@@ -188,6 +194,8 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
         peak_rss = std::max(peak_rss, rss);
         const auto k = kernel();
         const auto t = now();
+        if (saw_delta && t > prior_tick)
+            peak_cpu = std::max(peak_cpu.value_or(0), static_cast<double>(cpu) / (t - prior_tick));
         const bool many_cpu = t > prior_tick && static_cast<long double>(cpu) / (t - prior_tick) > r.request.cpu + 1;
         over_cpu_at = many_cpu ? (over_cpu_at ? over_cpu_at : t) : 0;
         prior_tick = t;
@@ -260,9 +268,17 @@ int watch(Store& store, Record r, Fd shared, const struct stat& inode, pid_t chi
                 const int result = WIFEXITED(status) && (!stopped || WEXITSTATUS(status) != 0) ? WEXITSTATUS(status) : 1;
                 const auto lease = store.lock();
                 r = store.read("live", r.id);
+                const auto elapsed = t - started;
+                std::optional<double> mean_cpu;
+                if (sampled && elapsed > 0) mean_cpu = static_cast<double>(sampled_cpu) / elapsed;
+                const bool overdeclared = result == 0 && !stopped && complete && elapsed >= second
+                    && peak_cpu && mean_cpu && r.request.cpu - std::max(*peak_cpu, *mean_cpu) >= 0.5;
                 const auto proof = reason + " status=" + std::to_string(status) + " peak_bytes=" + std::to_string(peak)
                     + " peak_rss_bytes=" + std::to_string(peak_rss)
                     + " sampled_cpu_ns=" + std::to_string(sampled_cpu)
+                    + " declared_cpu=" + std::to_string(r.request.cpu)
+                    + " mean_cpu=" + cpu_cores(mean_cpu) + " peak_cpu=" + cpu_cores(peak_cpu)
+                    + (overdeclared ? " over-declared-cpu" : "")
                     + " visibility=" + std::to_string(complete)
                     + " waited_token=" + std::to_string(waited_for_token)
                     + " waited_session=" + std::to_string(waited_for_session)

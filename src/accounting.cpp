@@ -39,6 +39,14 @@ Change event(const Record& r, std::string_view type, std::string_view detail)
             std::to_string(data.size()) + '\t' + data + '\n'};
 }
 
+std::string cpu_cores(std::optional<double> cores)
+{
+    if (!cores) return "-";
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2) << *cores;
+    return out.str();
+}
+
 std::string totals_text(const Config& cfg, const std::vector<Record>& records, Id except)
 {
     Totals totals;

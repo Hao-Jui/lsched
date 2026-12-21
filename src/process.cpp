@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <fcntl.h>
 #include <libproc.h>
@@ -11,6 +12,7 @@
 #include <sys/proc.h>
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
+#include <thread>
 #include <unistd.h>
 
 namespace lsched {
@@ -72,10 +74,29 @@ Presence presence(Identity p)
     return b->pbi_uid == geteuid() ? Presence::alive : Presence::unknown;
 }
 
-HealthMap observe(Store& store)
+HealthMap observe(Store& store, bool measure_cpu)
 {
+    const auto records = reservations(store);
+    struct Sample {
+        Tick tick;
+        std::vector<std::pair<Identity, std::uint64_t>> cpu;
+    };
+    std::map<Id, Sample> samples;
+    if (measure_cpu) {
+        for (const auto& r : records) {
+            if (r.state != State::running || r.boot != store.boot) continue;
+            Sample sample{now(), {}};
+            const auto collect = [&](Identity p) {
+                if (const auto metrics = usage(p)) sample.cpu.emplace_back(p, metrics->cpu_ns);
+            };
+            for (const auto p : r.roster) collect(p);
+            if (std::ranges::find(r.roster, r.launcher) == r.roster.end()) collect(r.launcher);
+            if (!sample.cpu.empty()) samples.emplace(r.id, std::move(sample));
+        }
+        if (!samples.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
     HealthMap result;
-    for (const auto& r : reservations(store)) {
+    for (const auto& r : records) {
         if (r.boot != store.boot) continue;
         Health h{};
         h.guard = r.guard;
@@ -88,6 +109,15 @@ HealthMap observe(Store& store)
         }
         h.survivors = presence(r.launcher) == Presence::alive
             || std::ranges::any_of(r.roster, [](Identity p) { return presence(p) == Presence::alive; });
+        if (const auto sample = samples.find(r.id); h.alive && sample != samples.end()) {
+            const auto elapsed = now() - sample->second.tick;
+            std::optional<std::uint64_t> cpu;
+            for (const auto& [p, before] : sample->second.cpu) {
+                if (const auto metrics = usage(p); metrics && metrics->cpu_ns >= before)
+                    cpu = cpu.value_or(0) + metrics->cpu_ns - before;
+            }
+            if (cpu && elapsed > 0) h.measured_cpu = static_cast<double>(*cpu) / elapsed;
+        }
         result[r.id] = h;
     }
     return result;

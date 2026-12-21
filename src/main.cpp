@@ -263,7 +263,7 @@ int main(int argc, char** argv)
         const bool raw = argc == 3 && std::string_view(argv[2]) == "--raw";
         if ((command == "queue" && (argc == 2 || raw)) || (command == "history" && argc == 2)) {
             Store store;
-            if (command == "queue") queue_report(store, observe(store), std::cout, raw);
+            if (command == "queue") queue_report(store, observe(store, true), std::cout, raw);
             else history(store, std::cout);
             return 0;
         }

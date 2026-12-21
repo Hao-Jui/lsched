@@ -14,6 +14,7 @@ struct Health {
     Identity guard, front;
     bool alive = false, front_alive = false, enforcing = false;
     bool survivors = false;
+    std::optional<double> measured_cpu;
 };
 using HealthMap = std::map<Id, Health>;
 struct Evaluation {
