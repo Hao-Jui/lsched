@@ -96,7 +96,6 @@ std::vector<Record> waiters(Store& store, Tick time)
         auto unheld = token(path, LOCK_EX);
         if (!r.ticket && (unheld || r.boot != store.boot || time - r.heartbeat >= stale)) {
             r.ticket = r.boot != store.boot ? 1 : std::min(time, r.heartbeat + stale);
-            r.eligible = false;
             ++r.revision;
             store.commit({update("waiting", r), event(r, "TICKET", "waiter-dead-or-stale")});
         }
@@ -153,7 +152,6 @@ Handle enqueue(Store& store, Record request)
         r.heartbeat = time;
         r.front = request.front;
         r.hold.clear();
-        r.eligible = false;
         ++r.revision;
         store.commit({update("waiting", r), event(r, "REATTACH", "ticket")});
         return {r.id, std::move(fd)};
@@ -283,6 +281,7 @@ Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, boo
     recover(store, health, active);
     auto pending = waiters(store, time);
     const auto priority = priorities(store);
+    const auto previous = prior(store);
     std::vector<Reservation> reservations;
     std::vector<Waiter> wait;
     Record* self = nullptr;
@@ -292,8 +291,10 @@ Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, boo
             r.heartbeat = time;
             r.eligible = disk;
         }
+        // The protected job keeps its room briefly after losing its launcher, so that a resubmission finds it.
+        const bool present = !r.ticket || (previous && previous->head == r.id && time - r.ticket < stale);
         wait.push_back({r.id, r.request, priority.rank(r.lane), r.age,
-                        r.eligible && !r.ticket, priority.baseline.contains(r.lane)});
+                        r.eligible && present, priority.baseline.contains(r.lane)});
     }
     if (!self) return {{Decision::hold, Reason::missing, {}}, {}, Fd{}};
     if (time - sampled >= 2 * second)
@@ -306,7 +307,6 @@ Evaluation evaluate(Store& store, Id id, const HealthMap& health, bool disk, boo
         reservations.push_back({r.id, r.request, r.state,
                                 enforcing ? std::optional(r.deadline + store.config.teardown) : std::nullopt});
     }
-    const auto previous = prior(store);
     auto decision = decide(store.config, reservations, wait, id, {time, pressure, disk, good}, previous);
     std::vector<Change> changes;
     if (decision.drain != previous && decision.reason != Reason::disk && decision.reason != Reason::pressure

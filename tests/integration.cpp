@@ -1221,7 +1221,7 @@ void wide_job()
     expect(f.wait(wide).first == 0, "wide job failed");
     for (const auto child : small) expect(f.wait(child).first == 0, "small job lost behind the wide job");
 
-    const auto before = f.start(job("30", "steady", {"-c", "5", "-t", "1m"}));
+    const auto before = f.start(job("40", "steady", {"-c", "5", "-t", "5m"}));
     const auto first = small.size() + 2;
     f.from_queue(first, "launcher");
     const auto again = f.start(job(".1", "wide-again", {"-c", "8", "-t", "1m"}));
@@ -1232,12 +1232,32 @@ void wide_job()
     expect(f.cmd(job("0", "beside", {})).first == 0, "harmless newcomer held back");
     const auto held = f.start(job("0", "held", {"-c", "5"}));
     until([&] { return contains(read(f.children[held].log), "drain"); }, "newcomer held for the protected job");
-    f.output({"cancel", std::to_string(first + 1)});
-    expect(f.wait(held).first == 0 && f.wait(again).first != 0, "cancelled wide job kept its room");
+    // A killed launcher does not cost the protected job its room if the job is resubmitted at once.
+    const auto id = std::to_string(first + 1);
+    expect(signal_to(f.children[again].process, SIGKILL), "kill the protected waiter");
+    until([&] { return contains(f.output({"queue", "--raw"}), id + " TICKET"); }, "protected waiter's ticket");
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const auto resumed = f.start(job(".1", "wide-again", {"-c", "8", "-t", "1m"}));
+    until([&] { return contains(read(f.children[resumed].log), "HOLD " + id + " drain"); }, "resubmitted wide job waits");
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    expect(occurrences(f.output({"history"}), "\tADMIT\t" + std::to_string(first + 33) + "\t") == 0,
+           "newcomer took the room of a resubmitted job");
+    // Without a resubmission the room is free again after 60 seconds.
+    for (const auto child : {held, resumed}) expect(signal_to(f.children[child].process, SIGKILL), "kill waiters");
+    for (const auto child : {again, held, resumed}) f.wait(child);
+    until([&] { return occurrences(f.output({"queue", "--raw"}), " TICKET ") == 2; }, "tickets of both waiters");
+    expect(f.cmd(job("0", "late", {"-c", "5"}), {{"LSCHED_TEST_TICK", "61000000000"}}).first == 0, "lost launcher kept the room");
+    // Cancelling the protected job frees the room at once.
+    const auto last = f.start(job(".1", "wide-again", {"-c", "8", "-t", "1m"}));
+    until([&] { return contains(read(f.children[last].log), "HOLD " + id + " drain"); }, "wide job waits once more");
+    const auto newcomer = f.start(job("0", "held", {"-c", "5"}));
+    until([&] { return contains(read(f.children[newcomer].log), "drain"); }, "newcomer held once more");
+    f.output({"cancel", id});
+    expect(f.wait(newcomer).first == 0 && f.wait(last).first != 0, "cancelled wide job kept its room");
     expect(contains(f.output({"queue", "--raw"}), "booked_cpu=5"), "steady job ended before the check");
     f.output({"cancel", std::to_string(first)});
     f.wait(before);
-    std::cout << "wide job: admitted under continuous small arrivals; cancelling a protected waiter frees its room\n";
+    std::cout << "wide job: admitted under continuous small arrivals; its room survives a resubmission and ends with a cancel\n";
 }
 
 int main(int argc, char** argv)

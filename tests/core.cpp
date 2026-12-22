@@ -215,7 +215,7 @@ void protected_room()
     const std::vector<Waiter> left{wait[1]};
     assert(!decide(defaults, after, left, 11, kernel, room).drain);
 
-    // Cancellation, or a launcher that died, releases the room in the next decision.
+    // A waiter that is cancelled or no longer eligible releases the room in the next decision.
     const auto cancelled = decide(defaults, live, left, 11, kernel, room);
     assert(cancelled.action == Decision::grant && !cancelled.drain);
     wait[0].eligible = false;
@@ -242,6 +242,12 @@ void protected_room()
     wait[1].request = job(1, 5 * gib);
     assert(decide(defaults, live, wait, 11, kernel).action == Decision::grant);
     live = {running(1, job(1, 4 * gib)), running(2, job(1, 5 * gib))};
+    assert(decide(defaults, live, wait, 11, kernel).action == Decision::drain_armed);
+
+    // Only one job of 6 GiB or more may run: a second one would delay the protected one.
+    live = {running(1, job(8))};
+    wait[0].request = job(8, 6 * gib);
+    wait[1].request = job(4, 6 * gib);
     assert(decide(defaults, live, wait, 11, kernel).action == Decision::drain_armed);
 
     // A projected start that slips keeps the room instead of dropping it for one decision.

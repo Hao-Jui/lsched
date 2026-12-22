@@ -35,8 +35,11 @@ ageing rules govern queue order. The oldest aged job, wide or exclusive,
 has its room held until it fits. A newer job still starts if it provably
 ends first, or if it fits beside the protected job whatever the order in
 which the running jobs end. An exclusive job therefore empties the pool,
-and a wide job only as far as it needs. Cancelling the protected job or
-losing its launcher frees the room. `TIME`
+and a wide job only as far as it needs. Cancelling the protected job
+frees the room at once; if only its launcher is lost, the room is kept for
+60 seconds so that the same job can be resubmitted. A running job without
+`-t` that never ends blocks the protected job, and the room held for it,
+for as long as it runs. `TIME`
 measures elapsed execution from admission and `WAIT TIME` measures the
 queue wait. The payload receives `LSCHED_EXCLUSIVE` (1 or 0) and
 `LSCHED_DEADLINE_EPOCH` (UTC epoch seconds, empty for an unlimited job).
