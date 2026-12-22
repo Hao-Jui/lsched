@@ -1221,13 +1221,17 @@ void wide_job()
     expect(f.wait(wide).first == 0, "wide job failed");
     for (const auto child : small) expect(f.wait(child).first == 0, "small job lost behind the wide job");
 
-    const auto before = f.start(job("40", "steady", {"-c", "5", "-t", "5m"}));
+    const auto before = f.start(job("240", "steady", {"-c", "5", "-t", "5m"}));
     const auto first = small.size() + 2;
     f.from_queue(first, "launcher");
     const auto again = f.start(job(".1", "wide-again", {"-c", "8", "-t", "1m"}));
     until([&] { return contains(read(f.children[again].log), "HOLD " + std::to_string(first + 1) + " cpu"); }, "second wide job waits");
-    for (unsigned i = 0; i < 30; ++i)
-        expect(f.cmd(job("0", "age-" + std::to_string(i), {})).first == 0, "ageing admission");
+    const auto age = [&] {
+        std::vector<std::size_t> runs;
+        for (unsigned i = 0; i < 30; ++i) runs.push_back(f.start(job("0", "age-" + std::to_string(i), {})));
+        for (const auto run : runs) expect(f.wait(run).first == 0, "ageing admission");
+    };
+    age();
     // Beside the protected job there is room for four CPUs: one goes ahead, five of the seven free ones do not.
     expect(f.cmd(job("0", "beside", {})).first == 0, "harmless newcomer held back");
     const auto held = f.start(job("0", "held", {"-c", "5"}));
@@ -1255,8 +1259,22 @@ void wide_job()
     f.output({"cancel", id});
     expect(f.wait(newcomer).first == 0 && f.wait(last).first != 0, "cancelled wide job kept its room");
     expect(contains(f.output({"queue", "--raw"}), "booked_cpu=5"), "steady job ended before the check");
+
+    // The room also stays reserved if it falls free while the launcher is lost.
+    const auto third = f.start(job(".1", "wide-third", {"-c", "8", "-t", "1m"}));
+    until([&] { return contains(read(f.children[third].log), "cpu"); }, "third wide job waits");
+    age();
+    const auto behind = f.start(job("0", "behind", {"-c", "5"}));
+    until([&] { return contains(read(f.children[behind].log), "drain"); }, "newcomer held behind the third job");
+    expect(signal_to(f.children[third].process, SIGKILL), "kill the third waiter");
+    f.wait(third);
+    until([&] { return contains(f.output({"queue", "--raw"}), " TICKET "); }, "third ticket");
     f.output({"cancel", std::to_string(first)});
     f.wait(before);
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    expect(!contains(read(f.children[behind].log), "ADMIT"), "newcomer took the free room of a lost job");
+    expect(f.cmd(job(".1", "wide-third", {"-c", "8", "-t", "1m"})).first == 0 && f.wait(behind).first == 0,
+           "resubmitted job and newcomer end in turn");
     std::cout << "wide job: admitted under continuous small arrivals; its room survives a resubmission and ends with a cancel\n";
 }
 

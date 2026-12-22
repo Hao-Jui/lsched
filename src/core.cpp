@@ -198,7 +198,7 @@ Decision decide(const Config& cfg, std::span<const Reservation> reservations,
 
     if (head && start == obs.now) {
         if (head->id == contender) return {Decision::grant, Reason::ready, {}};
-        return hold(Reason::priority);
+        return {Decision::hold, Reason::priority, Drain{head->id, start}};
     }
     const auto drain = head ? std::optional(Drain{head->id, start}) : std::nullopt;
     if (!self || !self->eligible) return {Decision::hold, Reason::missing, drain};

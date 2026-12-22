@@ -209,7 +209,8 @@ void protected_room()
     // Resource release: job 2 ends, the protected job starts at once beside job 1, and protection ends with it.
     auto after = live;
     after.pop_back();
-    assert(decide(defaults, after, wait, 11, kernel, room).action != Decision::grant);
+    const auto ready = decide(defaults, after, wait, 11, kernel, room);
+    assert(ready.action == Decision::hold && ready.drain && ready.drain->head == 10);
     assert(decide(defaults, after, wait, 10, kernel, room).action == Decision::grant);
     after.push_back(running(10, job(8)));
     const std::vector<Waiter> left{wait[1]};
